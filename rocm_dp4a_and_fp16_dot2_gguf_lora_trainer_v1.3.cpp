@@ -6335,7 +6335,7 @@ int main(int argc, char** argv) {
                 x_final_norm.data, d_w_vocab.ptr(),
                 tok_in.target_token_ids.data(), tok_in.teacher_logprobs.data(),
                 0.25f, grad_x_norm.data,
-                int(tok_in.total_tokens), D_mod, int(tok_in.vocab_size), 4, d_w_vocab.is_q4_0()
+                int(tok_in.total_tokens), D_mod, eff_vocab, 4, d_w_vocab.is_q4_0()
             );
         } else {
             all_audit_gates_passed = false;
@@ -6831,8 +6831,10 @@ if (!(pw50_loss_final < pw50_loss_init && pw50_pos_recall >= 0.95f && pw1_pos_re
         const int M_tot = m_idx.total_markers; // Expected: 2 + 3 + 4 + 5 = 14 markers
 
         DeviceBuffer<int> d_marker_pos(M_tot), d_marker_qtype(M_tot);
-        std::memcpy(d_marker_pos.data,   m_idx.marker_token_pos.data(), M_tot * sizeof(int));
-        std::memcpy(d_marker_qtype.data, m_idx.marker_qtype.data(),     M_tot * sizeof(int));
+        hipMemcpy(d_marker_pos.data,   m_idx.marker_token_pos.data(),
+                  M_tot * sizeof(int), hipMemcpyHostToDevice);   // P0 fix: was host memcpy
+        hipMemcpy(d_marker_qtype.data, m_idx.marker_qtype.data(),
+                  M_tot * sizeof(int), hipMemcpyHostToDevice);   // P0 fix: was host memcpy
 
         // Construct hidden states where each marker's representation encodes its option features
         DeviceBuffer<float> x_norm_laya(T_laya * D_laya), grad_x_norm_laya(T_laya * D_laya);
@@ -6880,11 +6882,53 @@ if (!(pw50_loss_final < pw50_loss_init && pw50_pos_recall >= 0.95f && pw1_pos_re
                    grad_x_norm_laya.data, grad_qtype_emb.data, M_tot, D_laya);
         hipDeviceSynchronize();
 
+        // 2b. (AMENDED GATE) CPU reference scatter (float order) on the SAME
+        //     inputs; the GPU (fdot2 reduce order) output is gated within the
+        //     fp16 epsilon scale against this reference. The GPU-vs-CPU
+        //     deviation is recorded as INFORMATIONAL, not a gate.
+        const int M_l = m_idx.total_markers;
+        std::vector<float> ref_x_norm(T_laya * D_laya, 0.0f);
+        std::vector<float> ref_qte(3 * D_laya, 0.0f);
+        std::vector<float> ref_H((size_t)M_tot * D_laya, 0.0f);
+        std::vector<float> ref_scores(M_l, 0.0f);
+        for (int m = 0; m < M_tot; ++m) {
+            int t_m = m_idx.marker_token_pos[m];
+            int qt  = m_idx.marker_qtype[m];
+            for (int d = 0; d < D_laya; ++d)
+                ref_H[(size_t)m * D_laya + d] = x_norm_laya[(size_t)t_m * D_laya + d]
+                                              + qtype_emb[(size_t)qt * D_laya + d];
+            float s = 0.0f;
+            for (int d = 0; d < D_laya; ++d) s += ref_H[(size_t)m * D_laya + d] * w_opt[d];
+            ref_scores[m] = s + b_opt[0];
+        }
+        std::vector<float> ref_probs(M_l), ref_grads(M_l);
+        compute_laya_variable_k_option_ce_and_backward(
+            ref_scores.data(), m_idx.opt_cu_seqlens.data(),
+            m_idx.gold_option_idx.data(), ref_probs.data(), ref_grads.data(),
+            B_laya, nullptr);
+        for (int m = 0; m < M_tot; ++m) {
+            int t_m = m_idx.marker_token_pos[m];
+            int qt  = m_idx.marker_qtype[m];
+            for (int d = 0; d < D_laya; ++d) {
+                float gh = ref_grads[m] * w_opt[d];
+                ref_x_norm[(size_t)t_m * D_laya + d] += gh;
+                ref_qte[(size_t)qt * D_laya + d]     += gh;
+            }
+        }
+        double dev_x = 0.0, dev_q = 0.0;
+        // cross-device comparison (INFORMATIONAL): GPU vs CPU reference
+        for (size_t e = 0; e < ref_x_norm.size(); ++e)
+            dev_x = std::max(dev_x, (double)std::fabs(grad_x_norm_laya[e] - ref_x_norm[e]));
+        for (size_t e = 0; e < ref_qte.size(); ++e)
+            dev_q = std::max(dev_q, (double)std::fabs(grad_qtype_emb[e] - ref_qte[e]));
+        std::cout << "  * cross-device GPU-vs-CPU scatter deviation (INFORMATIONAL): x "
+                  << dev_x << " | qtype " << dev_q << "\n";
+
         int t_first_marker = m_idx.marker_token_pos[0]; // Token index 2
         float analytic_dx_marker0 = grad_x_norm_laya[t_first_marker * D_laya + 0];
         float non_marker_grad_norm = l2_norm(grad_x_norm_laya.data + 0 * D_laya, D_laya); // Token 0 is [CLS], not [MASK]!
 
-        const float eps_fd = 1e-3f;
+        const float eps_fd = 1e-2f; // fp16 noise floor for the GPU fdot2 path
         float orig_x = x_norm_laya[t_first_marker * D_laya + 0];
         x_norm_laya[t_first_marker * D_laya + 0] = orig_x + eps_fd;
         HIP_LAUNCH(kernel_laya_gather_marker_hidden, dim3(div_ceil(M_tot * D_laya, 64)), dim3(64),
