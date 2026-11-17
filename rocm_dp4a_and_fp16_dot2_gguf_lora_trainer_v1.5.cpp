@@ -6113,6 +6113,10 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
 
     // v1.5: no resident embedding table — token rows are gathered on the host
     // (pinned stage) and only the batch's rows cross PCIe
+    if (BT <= 0) {
+        std::cerr << "[queue] --batch-tokens must be > 0 (got " << BT << ")\n";
+        return 2;
+    }
     float* emb_stage = nullptr;
     if (hipHostMalloc(&emb_stage, size_t(BT) * D * 4, hipHostMallocDefault) != hipSuccess) {
         std::cerr << "[v1.5] pinned emb stage alloc failed\n";
@@ -6246,12 +6250,54 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
 
     struct BatchSpan { int s0, s1, t0, t1; };
     auto make_batches = [&](const TokenIdBridgeBatchV2& ds) {
+        // v1.5.1: validate the whole dataset up front — before any H2D upload
+        // or kernel launch. Oversize/negative lengths, marker-count overflow
+        // and out-of-range marker positions abort here instead of corrupting
+        // the BT-sized device buffers mid-run.
+        int mi = 0;
+        for (int s = 0; s < int(ds.num_sequences); ++s) {
+            int L = ds.cu_seqlens[s + 1] - ds.cu_seqlens[s];
+            int nm = ds.n_markers[s];
+            if (L < 0 || nm < 0) {
+                std::cerr << "[queue] invalid negative length/markers at sequence " << s << "\n";
+                exit(2);
+            }
+            if (L > 3840) {
+                std::cerr << "[queue] sequence " << s << " length " << L
+                          << " exceeds max supported 3840 tokens (shared softmax buffer sc[3840])\n";
+                exit(2);
+            }
+            if (L > BT) {
+                std::cerr << "[queue] sequence " << s << " length " << L
+                          << " exceeds --batch-tokens " << BT
+                          << "; increase --batch-tokens (up to 3840) or truncate sequences\n";
+                exit(2);
+            }
+            if (nm > BT) {
+                std::cerr << "[queue] sequence " << s << " marker count " << nm
+                          << " exceeds --batch-tokens " << BT << "\n";
+                exit(2);
+            }
+            for (int k = 0; k < nm; ++k) {
+                int mp = ds.marker_pos[mi + k];
+                if (mp < 0 || mp >= L) {
+                    std::cerr << "[queue] sequence " << s << " marker_pos " << mp
+                              << " out of range [0, " << L << ")\n";
+                    exit(2);
+                }
+            }
+            mi += nm;
+        }
         std::vector<BatchSpan> out;
         int b = 0;
         while (b < int(ds.num_sequences)) {
-            int e = b, tok = 0;
-            while (e < int(ds.num_sequences) && tok + (ds.cu_seqlens[e + 1] - ds.cu_seqlens[e]) <= BT) {
+            int e = b, tok = 0, m_tok = 0;
+            while (e < int(ds.num_sequences) &&
+                   (e - b) < (BT + 1) &&
+                   tok + (ds.cu_seqlens[e + 1] - ds.cu_seqlens[e]) <= BT &&
+                   m_tok + ds.n_markers[e] <= BT) {
                 tok += ds.cu_seqlens[e + 1] - ds.cu_seqlens[e];
+                m_tok += ds.n_markers[e];
                 ++e;
             }
             if (e == b) e = b + 1;
@@ -6295,13 +6341,20 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
         std::vector<int> cu, tqt, gp_, gv, qt, ocu;
         build_meta(ds, sp, cu, tqt, gp_, gv, qt, ocu);
         int M = int(gp_.size()), Bq = int(gv.size());
-        if (T > 0) hipMemcpy(d_tqt.data, tqt.data(), size_t(T) * sizeof(int), hipMemcpyHostToDevice);
-        if (M > 0) hipMemcpy(d_mpos.data, gp_.data(), size_t(M) * sizeof(int), hipMemcpyHostToDevice);
+        // v1.5.1: enforce capacity BEFORE any H2D upload (the uploads are the
+        // overflow vector; make_batches already validated per-sequence).
+        if (T > BT || B + 1 > BT + 2 || M > BT) {
+            std::cerr << "[queue] batch exceeds --batch-tokens capacity (T=" << T
+                      << ", B=" << B << ", M=" << M << ", BT=" << BT << ")\n";
+            exit(2);
+        }
         for (int b = 0; b < B; ++b)
             if (cu[b + 1] - cu[b] > 3840) {
                 std::cerr << "[queue] sequence longer than 3840 tokens unsupported (shared softmax buffer sc[3840])\n";
                 exit(2);
             }
+        if (T > 0) hipMemcpy(d_tqt.data, tqt.data(), size_t(T) * sizeof(int), hipMemcpyHostToDevice);
+        if (M > 0) hipMemcpy(d_mpos.data, gp_.data(), size_t(M) * sizeof(int), hipMemcpyHostToDevice);
         // v1.5: Pcache removed — probs recomputed in the backward kernels
         std::vector<int> ids(ds.input_token_ids.begin() + sp.t0, ds.input_token_ids.begin() + sp.t1);
         if (getenv("V14DBG")) fprintf(stderr, "[dbg] batch T=%d B=%d M=%d: encoding...\n", T, B, M);
