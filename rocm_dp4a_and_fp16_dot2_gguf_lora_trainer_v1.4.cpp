@@ -5986,7 +5986,9 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
         float* xin = xb.data;
         float* xout = xa.data;
         for (int l = 0; l < num_layers; ++l) {
+            if (getenv("V14DBG")) fprintf(stderr, "[dbg] layer %d stream...\n", l);
             gpu_staging.stream_layer_and_gather_ple_to_gpu(l, host_layers[l], nullptr, 0, D);
+            if (getenv("V14DBG")) fprintf(stderr, "[dbg] layer %d streamed\n", l);
             bool loc = (layer_sched[l] == LAYER_ATTN_LOCAL);
             float theta = loc ? model_desc.local_rope_theta : model_desc.rope_theta;
             int win = loc ? model_desc.attention_window_size : 0;
@@ -6004,6 +6006,7 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
             HIP_LAUNCH(kernel_rope_forward, dim3(div_ceil(kp, 64)), dim3(64), kl.data, kr.data, d_cu.data, T, B, S_len, H_kv, Dh, theta);
             HIP_LAUNCH(kernel_flash_attention_windowed_forward, dim3(div_ceil(T * H_q, 64)), dim3(64),
                        qr.data, kr.data, vl.data, d_cu.data, etmp.data, ao.data, T, B, S_len, H_q, H_kv, Dh, false, win);
+            if (getenv("V14DBG")) { hipDeviceSynchronize(); fprintf(stderr, "[dbg] layer %d attn ok\n", l); }
             HIP_LAUNCH(kernel_quantize_fp32_to_q8_1, dim3(div_ceil(T * nb_D, 64)), dim3(64), ao.data, q8D.data, T * nb_D);
             HIP_LAUNCH(kernel_gguf_forward_dp4a, dim3(div_ceil(D, 32), T), dim3(32, 1),
                        gpu_staging.d_w_o.ptr(), q8D.data, etmp.data, T, D, nb_D, gpu_staging.d_w_o.is_q4_0());
