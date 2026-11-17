@@ -123,6 +123,11 @@ typedef int hipError_t;
 #define hipMemcpyDeviceToHost 2
 #define HIP_LAUNCH(kernel, grid, block, ...) kernel(__VA_ARGS__)
 
+inline hipError_t hipMalloc(void** ptr, size_t size) {
+    *ptr = std::aligned_alloc(64, (size + 63) & ~size_t(63));
+    std::memset(*ptr, 0, size);
+    return (*ptr != nullptr) ? hipSuccess : -1;
+}
 inline hipError_t hipMallocManaged(void** ptr, size_t size) {
     *ptr = std::aligned_alloc(64, (size + 63) & ~size_t(63));
     return (*ptr != nullptr) ? hipSuccess : -1;
@@ -133,6 +138,10 @@ inline hipError_t hipFree(void* ptr) {
 }
 inline hipError_t hipMemcpy(void* dst, const void* src, size_t size, int) {
     std::memcpy(dst, src, size);
+    return hipSuccess;
+}
+inline hipError_t hipMemsetAsync(void* dst, int val, size_t size, int) {
+    std::memset(dst, val, size);
     return hipSuccess;
 }
 inline hipError_t hipMemset(void* dst, int val, size_t size) {
@@ -176,6 +185,10 @@ struct DeviceBuffer {
         release();
         count = n;
         if (n > 0) {
+            // v1.5.1: stays MANAGED — the suite host-writes quantized weights
+            // directly into .data and kernels read them back (unified memory
+            // contract). The queue's ROCm 10.1 flakiness was fixed by removing
+            // the per-stream free/realloc churn, not by leaving managed.
             hipMallocManaged(reinterpret_cast<void**>(&data), n * sizeof(T));
             std::memset(data, 0, n * sizeof(T));
         }
@@ -3616,14 +3629,18 @@ struct GPUWeightStreamStaging {
             currently_loaded_layer = layer_idx;
         }
         if (!host_w.host_ple_table_fp16.empty() && host_token_ids != nullptr) {
+            // v1.5.1: gather rows on the HOST, then one H2D memcpy — the
+            // buffer is plain device memory now (no host writes allowed).
+            std::vector<uint16_t> gathered(size_t(T) * D);
             for (int t = 0; t < T; ++t) {
                 int tok = host_token_ids[t];
                 std::memcpy(
-                    d_ple_gathered_fp16.data + t * D,
-                    host_w.host_ple_table_fp16.data() + tok * D,
+                    gathered.data() + size_t(t) * D,
+                    host_w.host_ple_table_fp16.data() + size_t(tok) * D,
                     D * sizeof(uint16_t)
                 );
             }
+            hipMemcpy(d_ple_gathered_fp16.data, gathered.data(), gathered.size() * sizeof(uint16_t), hipMemcpyHostToDevice);
             total_streamed_bytes += T * D * sizeof(uint16_t);
         }
     }
