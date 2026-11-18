@@ -4,11 +4,14 @@ Single-file HIP trainer for gfx1030 (RX 6800) + AMD X3D host. Validates itself:
 running the binary with no mode flags executes the full PARTs 1–9 gate suite
 and exits 0 only if every gate passes.
 
-## Current version: **v1.5.3** (Phase B)
+## Current version: **v1.5.4** (Phase C)
 
 | file | what it is |
 |---|---|
-| `rocm_dp4a_and_fp16_dot2_gguf_lora_trainer_v1.5.cpp` | **current source** (v1.5.2 + Phase B: VRAM-budgeted BT auto-size, head-arena diet Stage 1, grad accumulation; dual-compiles hipcc/g++) |
+| `rocm_dp4a_and_fp16_dot2_gguf_lora_trainer_v1.5.cpp` | **current source** (v1.5.3 + Phase C: double-buffered streaming fallback — zero-stream legacy-serial default, dual-stream prefetch opt-in; dual-compiles hipcc/g++) |
+| `HANDOFF-v1.5.4-phase-c.md` | v1.5.4 change list, ROCm 10.1.0 stream-creation forensics, Q5 crossover table, upstream-report draft |
+| `PHASE-C-PLAN.md` | Phase C design plan (patch specs + verification matrix) |
+| `verification/gen_green_workload.py` | GPU-green tiny workload generator (modernbert_tiny, impl-da recipe) + `--soak` 300-seq train set |
 | `HANDOFF-v1.5.3-phase-b.md` | v1.5.3 change list, slice-lifetime diet table, size_t audit, verification numbers |
 | `PHASE-B-PLAN.md` | Phase B design plan (patch specs + lifetime proofs) |
 | `HANDOFF-v1.5.2-phase-d-a.md` | v1.5.2 change list, verification numbers, known issues |
@@ -63,6 +66,40 @@ the trainer silently falls back to scalar fdot2 dots.
 ./rocm_dp4a_trainer_v1.5_gpu --weights <safetensors> --rtok <v2> \
     [--val-rtok <v2>] --out <dir> [--epochs N] [--lr F] [--batch-tokens T]
 ```
+
+## What v1.5.4 changed vs v1.5.3 (Phase C)
+
+- **Double-buffered streaming fallback (Q5), shipped zero-stream serial:** one
+  `d_stage_slab = 2 * layer_bytes` VRAM slab with `d_slot[l & 1]` views swapped
+  in via a single `mat_for()` branch (Q1 clean boundary — zero kernel call-site
+  changes); host weights packed into one contiguous pinned slab mirroring the
+  resident `a256` offsets, so streaming moves ONE contiguous transfer per layer
+  instead of v1.5.3's seven per-tensor copies. RLIMIT_MEMLOCK pre-check with
+  pageable-slab + 2-slot pinned bounce-ring fallback. No `hipHostRegister`.
+- **Dual-stream prefetch (2 × `hipStreamNonBlocking` + 5 timing-disabled
+  events, fenced prologue/loop per the Q5 skeleton) is OPT-IN via
+  `TRAINER_ASYNC_STREAM=1`** — any `hipStreamCreateWithFlags` in this binary is
+  a ~50%-fatal startup lottery under ROCm 10.1.0 / HIP 7.16.0 (upstream defect:
+  ROCr zeroes an internal object with ALIGNED YMM `vmovdqa` stores on a
+  16-BYTE-aligned heap chunk; forensic details + upstream-report draft in
+  `HANDOFF-v1.5.4-phase-c.md`). The default path allocates nothing new and is
+  8/8 stable. Re-enable async after an AMD fix — kernel call sites will not
+  change (that is the Q1 boundary).
+- **Streaming throughput measured = resident throughput** (22.2 → 21.5 steps/s
+  both modes, 15-batch soak): the packed-slab serial path already hides PCIe
+  behind compute at every BT this trainer uses (Q5 crossover BT* ≈ 350).
+- **`TRAINER_FORCE_STREAMING=1` / `--force-streaming`** force the streaming
+  path for testing (ModernBERT-large fits resident; this is the only way to
+  exercise it). `TRAINER_SYNC_STREAM=1` is a documented no-op (legacy serial
+  IS the default).
+- **Bug fix (pre-existing v1.5.3):** `ENC_TOK` assumed Q8_1 = 36 B/block; the
+  real `block_q8_1` is 40 B (`fp32 d + fp32 s + 8×i32`). Drift
+  0.125×(D+M_ffn) B/token — ModernBERT-large-era inputs survived only via the
+  1 MiB arena-ctor slack; D=256/M=512 inputs overflowed `enc_arena` by
+  512 KiB (`Arena::check` exit 3). Now uses `sizeof(block_q8_1)`.
+- **Throughput line:** the periodic loss print now includes steps/s and
+  cumulative streamed MiB (fires every 10 steps; was 25).
+- **CLI:** new `--force-streaming` (argv twin of the env knob).
 
 ## What v1.5.3 changed vs v1.5.2 (Phase B)
 
