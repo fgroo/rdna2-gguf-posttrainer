@@ -1,5 +1,42 @@
 /*
  * ============================================================================
+ * v1.5.2 PATCH (Phase D+A: memory hygiene + resident-first slab, 2026-11-18)
+ *  - PHASE D (training-path hygiene): queue path allocates plain VRAM via
+ *    hipMalloc + stream-ordered zeroing (g_train_alloc_vram); the PARTs 1-9
+ *    suite keeps its hipMallocManaged host-write contract (Q8a). Per-batch
+ *    metadata H2D (ids/cu/tqt/mpos) now sources a pinned staging buffer.
+ *    TRAINER_RT_ASSERT + host-side envelope scan (T/B/M, cu_seqlens, token
+ *    ids, marker positions) runs BEFORE every batch's first H2D; discrete
+ *    gfx1030 agent asserted at startup; one hipDeviceSynchronize per training
+ *    step and before teardown.
+ *  - PHASE D (dual-compile restore): v1.4's SECTION 9.3 kernels broke the
+ *    g++ host path (unguarded blockIdx/<<<>>> and missing hipHostMalloc
+ *    stub). Host stubs added (hipHostMalloc/hipHostFree/hipMemGetInfo/
+ *    hipGetLastError); SECTION 9.3 kernels got guarded CPU bodies; all 21
+ *    chevron launches converted to HIP_LAUNCH (GPU semantics unchanged:
+ *    hipLaunchKernelGGL on the default stream).
+ *  - PHASE A (resident-first slab): startup queries hipMemGetInfo, reserves
+ *    B_guard = max(1536 MiB, 10% total) + 256 MiB params/AdamW, auto-sizes BT
+ *    (floor = --batch-tokens, 256-token rounding, cap 16384 pending the
+ *    size_t kernel-index audit). If B_weights + C_tok*BT fits, ALL frozen
+ *    layer weights upload once into ONE monolithic hipMalloc slab with
+ *    per-tensor align256 offsets (sum-of-aligned-strides layout — aligning
+ *    only the layer sum would let the last tensor bleed into the next
+ *    layer's first tensor). Queue forward reads weights through
+ *    gpu_staging.mat_for(l,k); the v1.5.1 per-layer streaming path is the
+ *    untouched fallback (Q2b: single slab alloc attempt, clear HIP error
+ *    state, fall back cleanly; TRAINER_FORCE_STREAMING=1 forces the fallback
+ *    for testing). Zero per-batch weight DMA in resident mode.
+ *  - VERIFY: suite PARTs 1-9 exit 0 (gfx1030, ROCm 10.1.0); queue smoke
+ *    resident x3 + forced-streaming x1 + g++ CPU x1 all finite (val NLL
+ *    0.672-0.674), 0 NaN/Inf in every exported snapshot; MERGE-CHECKLIST
+ *    grep audit green. KNOWN PRE-EXISTING (not from this patch): the 30x3500
+ *    long-sequence queue stress input SIGSEGV/SIGBUSes on committed v1.5.1
+ *    identically (see HANDOFF-v1.5.2-phase-d-a.md).
+ * ============================================================================
+ */
+/*
+ * ============================================================================
  * v1.5.1 PATCH (queue-mode correctness, 2026-11-17)
  *  - FIX(V-loader): Wqkv V rows were indexed at 2*D + r — correct only when
  *    D_kv == D. GQA models (D_kv < D) read out-of-bounds heap as V weights →
@@ -88,6 +125,7 @@
  */
 
 #include <cmath>
+#include <sys/resource.h>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -123,8 +161,9 @@ typedef int hipError_t;
 #define hipMemcpyDeviceToHost 2
 #define HIP_LAUNCH(kernel, grid, block, ...) kernel(__VA_ARGS__)
 
-inline hipError_t hipMalloc(void** ptr, size_t size) {
-    *ptr = std::aligned_alloc(64, (size + 63) & ~size_t(63));
+template <typename T>
+inline hipError_t hipMalloc(T** ptr, size_t size) {
+    *ptr = static_cast<T*>(std::aligned_alloc(64, (size + 63) & ~size_t(63)));
     std::memset(*ptr, 0, size);
     return (*ptr != nullptr) ? hipSuccess : -1;
 }
@@ -148,6 +187,24 @@ inline hipError_t hipMemset(void* dst, int val, size_t size) {
     std::memset(dst, val, size);
     return hipSuccess;
 }
+// v1.5.2 (Phase D): restore the host-stub path — v1.5.1 referenced these
+// HIP calls unguarded, breaking the g++ dual-compile mandated by §7.1.
+#define hipHostMallocDefault 0x0
+template <typename T>
+inline hipError_t hipHostMalloc(T** ptr, size_t size, unsigned int) {
+    *ptr = static_cast<T*>(std::aligned_alloc(4096, (size + 4095) & ~size_t(4095)));
+    return (*ptr != nullptr) ? hipSuccess : -1;
+}
+inline hipError_t hipHostFree(void* ptr) {
+    std::free(ptr);
+    return hipSuccess;
+}
+inline hipError_t hipMemGetInfo(size_t* free_b, size_t* total_b) {
+    *total_b = size_t(16) << 30;
+    *free_b  = size_t(13) << 30;
+    return hipSuccess;
+}
+inline hipError_t hipGetLastError() { return hipSuccess; }
 inline hipError_t hipDeviceSynchronize() { return hipSuccess; }
 #endif
 
@@ -155,28 +212,44 @@ inline uint32_t div_ceil(int total, int block_size = 64) {
     return static_cast<uint32_t>((total + block_size - 1) / block_size);
 }
 
+// v1.5.2 (Phase D): false -> gate suite allocates managed buffers (hidden
+// host-write contract); true -> training/queue path allocates plain VRAM.
+// Flipped in main() after CLI parse, before any DeviceBuffer allocation.
+inline bool g_train_alloc_vram = false;
+
 template <typename T>
 struct DeviceBuffer {
     T* data = nullptr;
     size_t count = 0;
+    bool owned = true;
 
     DeviceBuffer() = default;
     explicit DeviceBuffer(size_t n) { allocate(n); }
     ~DeviceBuffer() { release(); }
 
+    void set_view(void* p, size_t n) {
+        release();
+        data = static_cast<T*>(p);
+        count = n;
+        owned = false;
+    }
+
     DeviceBuffer(const DeviceBuffer&) = delete;
     DeviceBuffer& operator=(const DeviceBuffer&) = delete;
-    DeviceBuffer(DeviceBuffer&& other) noexcept : data(other.data), count(other.count) {
+    DeviceBuffer(DeviceBuffer&& other) noexcept : data(other.data), count(other.count), owned(other.owned) {
         other.data = nullptr;
         other.count = 0;
+        other.owned = false;
     }
     DeviceBuffer& operator=(DeviceBuffer&& other) noexcept {
         if (this != &other) {
             release();
             data = other.data;
             count = other.count;
+            owned = other.owned;
             other.data = nullptr;
             other.count = 0;
+            other.owned = false;
         }
         return *this;
     }
@@ -185,20 +258,30 @@ struct DeviceBuffer {
         release();
         count = n;
         if (n > 0) {
-            // v1.5.1: stays MANAGED — the suite host-writes quantized weights
-            // directly into .data and kernels read them back (unified memory
-            // contract). The queue's ROCm 10.1 flakiness was fixed by removing
-            // the per-stream free/realloc churn, not by leaving managed.
-            hipMallocManaged(reinterpret_cast<void**>(&data), n * sizeof(T));
-            std::memset(data, 0, n * sizeof(T));
+            // v1.5.2 (Phase D): dual-mode. Training/queue path (DeviceVRAM)
+            // uses plain hipMalloc + stream-ordered async zeroing —
+            // hipMallocManaged host-write coherency is flaky under ROCm
+            // 10.1 under churn. The gate suite (SuiteManaged) keeps managed
+            // buffers: it host-writes quantized weights directly into .data
+            // and kernels read them back (unified memory contract).
+            if (g_train_alloc_vram) {
+                if (hipMalloc(reinterpret_cast<void**>(&data), n * sizeof(T)) != hipSuccess) {
+                    std::cerr << "[v1.5.1] hipMalloc failed for " << (n * sizeof(T)) << " bytes\n";
+                    exit(3);
+                }
+                hipMemsetAsync(data, 0, n * sizeof(T), 0);
+            } else {
+                hipMallocManaged(reinterpret_cast<void**>(&data), n * sizeof(T));
+                std::memset(data, 0, n * sizeof(T));
+            }
         }
     }
     void release() {
-        if (data) {
+        if (data && owned) {
             hipFree(data);
-            data = nullptr;
-            count = 0;
         }
+        data = nullptr;
+        count = 0;
     }
     void zero() {
         if (data && count > 0) {
@@ -3476,7 +3559,22 @@ struct DeviceFrozenGGUFMatrix {
     FrozenWeightDtype        dtype = FROZEN_Q4_0;
     DeviceBuffer<block_q4_0> d_q4;
     DeviceBuffer<block_q8_0> d_q8;
+    bool view_backed = false;  // v1.5.2 Phase A: view into the resident slab
+
+    void bind_view(void* pool_ptr, size_t num_blocks, FrozenWeightDtype dt) {
+        dtype = dt;
+        view_backed = true;
+        if (dtype == FROZEN_Q8_0) {
+            d_q8.set_view(pool_ptr, num_blocks);
+            d_q4.release();
+        } else {
+            d_q4.set_view(pool_ptr, num_blocks);
+            d_q8.release();
+        }
+    }
+
     void allocate(size_t num_blocks, FrozenWeightDtype dt) {
+        if (view_backed) return;  // v1.5.2: resident-slab view, never realloc
         dtype = dt;
         if (dtype == FROZEN_Q8_0) {
             if (d_q8.count == num_blocks) {
@@ -3496,7 +3594,7 @@ struct DeviceFrozenGGUFMatrix {
     }
 
     size_t copy_from_host(const HostFrozenGGUFMatrix& h) {
-        {
+        if (!view_backed) {
             size_t nb = (h.dtype == FROZEN_Q8_0) ? h.q8.size() : h.q4.size();
             allocate(nb, h.dtype);  // P1-f: unconditional allocate (releases+reallocates)
         }
@@ -3591,7 +3689,18 @@ struct GPUWeightStreamStaging {
     DeviceFrozenGGUFMatrix d_w_q, d_w_k, d_w_v, d_w_o;
     DeviceFrozenGGUFMatrix d_w_gate, d_w_up, d_w_down;
     DeviceBuffer<uint16_t> d_ple_gathered_fp16;
+    bool resident_weights = false;  // v1.5.2 Phase A: weights live in the slab
+    std::vector<DeviceFrozenGGUFMatrix> res_layers;  // [layer * 7 + k] views
     int currently_loaded_layer = -1;
+
+    DeviceFrozenGGUFMatrix& mat_for(int layer_idx, int k) {
+        if (resident_weights) return res_layers[(size_t)layer_idx * 7 + (size_t)k];
+        switch (k) {
+            case 0: return d_w_q; case 1: return d_w_k; case 2: return d_w_v;
+            case 3: return d_w_o; case 4: return d_w_gate; case 5: return d_w_up;
+            default: return d_w_down;
+        }
+    }
     size_t total_streamed_bytes = 0;
 
     // A1 & A4: Description-driven staging allocation with per-tensor FrozenWeightDtype
@@ -3618,7 +3727,7 @@ struct GPUWeightStreamStaging {
         const int* host_token_ids,
         int T, int D
     ) {
-        if (currently_loaded_layer != layer_idx) {
+        if (!resident_weights && currently_loaded_layer != layer_idx) {
             total_streamed_bytes += d_w_q.copy_from_host(host_w.w_q);
             total_streamed_bytes += d_w_k.copy_from_host(host_w.w_k);
             total_streamed_bytes += d_w_v.copy_from_host(host_w.w_v);
@@ -5191,6 +5300,7 @@ __global__ void kernel_layernorm_fwd(const float* __restrict__ x, const float* _
                                      const float* __restrict__ b, float* __restrict__ out,
                                      float* __restrict__ mean, float* __restrict__ rstd,
                                      int T, int D, float eps) {
+#if defined(__HIP_DEVICE_COMPILE__)
     int t = blockIdx.x;
     __shared__ float red[64];
     float s1 = 0.f, s2 = 0.f;
@@ -5206,12 +5316,27 @@ __global__ void kernel_layernorm_fwd(const float* __restrict__ x, const float* _
         float nh = (x[t * D + d] - m) * rs;
         out[t * D + d] = nh * w[d] + (b != nullptr ? b[d] : 0.f);
     }
+#else
+    // v1.5.2 (Phase D): CPU body restored — v1.4 added SECTION 9.3 without
+    // host bodies, breaking the §7.1 dual-compile (g++ build).
+    #pragma omp parallel for schedule(static)
+    for (int t = 0; t < T; ++t) {
+        float s1 = 0.f, s2 = 0.f;
+        for (int d = 0; d < D; ++d) { float v = x[t * D + d]; s1 += v; s2 += v * v; }
+        float m = s1 / D;
+        float rs = 1.0f / std::sqrt(s2 / D - m * m + eps);
+        mean[t] = m; rstd[t] = rs;
+        for (int d = 0; d < D; ++d)
+            out[t * D + d] = (x[t * D + d] - m) * rs * w[d] + (b != nullptr ? b[d] : 0.f);
+    }
+#endif
 }
 
 __global__ void kernel_layernorm_bwd_dx(const float* __restrict__ dy, const float* __restrict__ x,
                                         const float* __restrict__ w, const float* __restrict__ mean,
                                         const float* __restrict__ rstd, float* __restrict__ dx,
                                         int T, int D) {
+#if defined(__HIP_DEVICE_COMPILE__)
     int t = blockIdx.x;
     __shared__ float red[64];
     float m = mean[t], rs = rstd[t];
@@ -5230,11 +5355,29 @@ __global__ void kernel_layernorm_bwd_dx(const float* __restrict__ dy, const floa
         float xhat = (x[t * D + d] - m) * rs;
         dx[t * D + d] = rs * (dy[t * D + d] * w[d] - s1 - xhat * s2);
     }
+#else
+    #pragma omp parallel for schedule(static)
+    for (int t = 0; t < T; ++t) {
+        float m = mean[t], rs = rstd[t];
+        float a1 = 0.f, a2 = 0.f;
+        for (int d = 0; d < D; ++d) {
+            float dyw = dy[t * D + d] * w[d];
+            a1 += dyw;
+            a2 += dyw * (x[t * D + d] - m) * rs;
+        }
+        float s1 = a1 / D, s2 = a2 / D;
+        for (int d = 0; d < D; ++d) {
+            float xhat = (x[t * D + d] - m) * rs;
+            dx[t * D + d] = rs * (dy[t * D + d] * w[d] - s1 - xhat * s2);
+        }
+    }
+#endif
 }
 
 __global__ void kernel_layernorm_bwd_wb(const float* __restrict__ dy, const float* __restrict__ x,
                                         const float* __restrict__ mean, const float* __restrict__ rstd,
                                         float* __restrict__ dw, float* __restrict__ db, int T, int D) {
+#if defined(__HIP_DEVICE_COMPILE__)
     int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= D) return;
     float a1 = 0.f, a2 = 0.f;
@@ -5245,15 +5388,34 @@ __global__ void kernel_layernorm_bwd_wb(const float* __restrict__ dy, const floa
     }
     dw[d] = a2;
     db[d] = a1;
+#else
+    #pragma omp parallel for schedule(static)
+    for (int d = 0; d < D; ++d) {
+        float a1 = 0.f, a2 = 0.f;
+        for (int t = 0; t < T; ++t) {
+            float dyv = dy[t * D + d];
+            a1 += dyv;
+            a2 += dyv * (x[t * D + d] - mean[t]) * rstd[t];
+        }
+        dw[d] = a2;
+        db[d] = a1;
+    }
+#endif
 }
 
 __global__ void kernel_gelu_fwd(const float* __restrict__ x, float* __restrict__ y, int n) {
+#if defined(__HIP_DEVICE_COMPILE__)
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = 0.5f * x[i] * (1.f + erff(x[i] * 0.70710678118f));
+#else
+    #pragma omp parallel for schedule(static)
+    for (int i = 0; i < n; ++i) y[i] = 0.5f * x[i] * (1.f + erff(x[i] * 0.70710678118f));
+#endif
 }
 
 __global__ void kernel_gelu_bwd(const float* __restrict__ dy, const float* __restrict__ x,
                                 float* __restrict__ dx, int n) {
+#if defined(__HIP_DEVICE_COMPILE__)
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) {
         float xv = x[i];
@@ -5261,16 +5423,31 @@ __global__ void kernel_gelu_bwd(const float* __restrict__ dy, const float* __res
         float dval = 0.5f * (1.f + e) + xv * expf(-0.5f * xv * xv) * 0.39894228040f;
         dx[i] = dy[i] * dval;
     }
+#else
+    #pragma omp parallel for schedule(static)
+    for (int i = 0; i < n; ++i) {
+        float xv = x[i];
+        float e = erff(xv * 0.70710678118f);
+        float dval = 0.5f * (1.f + e) + xv * expf(-0.5f * xv * xv) * 0.39894228040f;
+        dx[i] = dy[i] * dval;
+    }
+#endif
 }
 
 __global__ void kernel_add_qtype_emb(float* __restrict__ h, const float* __restrict__ temb,
                                      const int* __restrict__ tok_qt, int T, int D) {
+#if defined(__HIP_DEVICE_COMPILE__)
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < T * D) h[idx] += temb[tok_qt[idx / D] * D + (idx % D)];
+#else
+    #pragma omp parallel for schedule(static)
+    for (int idx = 0; idx < T * D; ++idx) h[idx] += temb[tok_qt[idx / D] * D + (idx % D)];
+#endif
 }
 
 __global__ void kernel_type_emb_bwd(const float* __restrict__ dh, const int* __restrict__ tok_qt,
                                     float* __restrict__ dtemb, int T, int D) {
+#if defined(__HIP_DEVICE_COMPILE__)
     int d = blockIdx.x * blockDim.x + threadIdx.x;
     if (d >= D) return;
     for (int qt = 0; qt < 3; ++qt) {
@@ -5278,18 +5455,38 @@ __global__ void kernel_type_emb_bwd(const float* __restrict__ dh, const int* __r
         for (int t = 0; t < T; ++t) if (tok_qt[t] == qt) a += dh[t * D + d];
         dtemb[qt * D + d] = a;
     }
+#else
+    #pragma omp parallel for schedule(static)
+    for (int d = 0; d < D; ++d) {
+        for (int qt = 0; qt < 3; ++qt) {
+            float a = 0.f;
+            for (int t = 0; t < T; ++t) if (tok_qt[t] == qt) a += dh[t * D + d];
+            dtemb[qt * D + d] = a;
+        }
+    }
+#endif
 }
 
 __global__ void kernel_gather_rows(const float* __restrict__ src, const int* __restrict__ pos,
                                    float* __restrict__ dst, int M, int D) {
+#if defined(__HIP_DEVICE_COMPILE__)
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < M * D) dst[idx] = src[static_cast<int64_t>(pos[idx / D]) * D + (idx % D)];
+#else
+    #pragma omp parallel for schedule(static)
+    for (int idx = 0; idx < M * D; ++idx) dst[idx] = src[static_cast<int64_t>(pos[idx / D]) * D + (idx % D)];
+#endif
 }
 
 __global__ void kernel_add_rows(float* __restrict__ dst, const float* __restrict__ src,
                                 const int* __restrict__ pos, int M, int D) {
+#if defined(__HIP_DEVICE_COMPILE__)
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx < M * D) dst[static_cast<int64_t>(pos[idx / D]) * D + (idx % D)] += src[idx];
+#else
+    #pragma omp parallel for schedule(static)
+    for (int idx = 0; idx < M * D; ++idx) dst[static_cast<int64_t>(pos[idx / D]) * D + (idx % D)] += src[idx];
+#endif
 }
 
 // head MHA per sequence: x [L,1024] -> qkv already projected; P [H,L,L] fp16 cache
@@ -5301,6 +5498,7 @@ __global__ void kernel_add_rows(float* __restrict__ dst, const float* __restrict
 __global__ void kernel_head_mha_fwd(const float* __restrict__ qkv, float* __restrict__ attn_out,
                                     float* __restrict__ mrow, float* __restrict__ srow,
                                     int L, int H, int Dh) {
+#if defined(__HIP_DEVICE_COMPILE__)
     const int t = blockIdx.x, h = blockIdx.y, e = threadIdx.x;
     if (t >= L || e >= Dh || Dh > 64) return;
     __shared__ float red[64];
@@ -5337,11 +5535,43 @@ __global__ void kernel_head_mha_fwd(const float* __restrict__ qkv, float* __rest
         acc += p * v[e];
     }
     attn_out[(int64_t)t * H * Dh + h * Dh + e] = acc;
+#else
+    // v1.5.2: CPU body — serial per-(t,h) lane emulation, one OMP row per t.
+    (void)Dh; // guarded: callers pass Dh <= 64
+    #pragma omp parallel for schedule(static)
+    for (int t = 0; t < L; ++t) {
+        float sc[3840];
+        for (int h = 0; h < H; ++h) {
+            const float* q = qkv + (int64_t)t * 3 * H * Dh + h * Dh;
+            const float inv8 = 1.0f / std::sqrt((float)Dh);
+            for (int s = 0; s < L; ++s) {
+                const float* k = qkv + (int64_t)s * 3 * H * Dh + H * Dh + h * Dh;
+                float dsum = 0.f;
+                for (int e = 0; e < Dh; ++e) dsum += q[e] * k[e];
+                sc[s] = dsum * inv8;
+            }
+            float mx = -3e30f;
+            for (int s = 0; s < L; ++s) mx = std::fmax(mx, sc[s]);
+            float su = 0.f;
+            for (int s = 0; s < L; ++s) su += expf(sc[s] - mx);
+            mrow[(int64_t)t * H + h] = mx;
+            srow[(int64_t)t * H + h] = su;
+            const float invS = 1.f / su;
+            for (int e = 0; e < Dh; ++e) {
+                float acc = 0.f;
+                for (int s = 0; s < L; ++s)
+                    acc += expf(sc[s] - mx) * invS * qkv[(int64_t)s * 3 * H * Dh + 2 * H * Dh + h * Dh + e];
+                attn_out[(int64_t)t * H * Dh + h * Dh + e] = acc;
+            }
+        }
+    }
+#endif
 }
 
 __global__ void kernel_head_mha_bwd_D(const float* __restrict__ dout, const float* __restrict__ qkv,
                                       float* __restrict__ Drow, const float* __restrict__ mrow,
                                       const float* __restrict__ srow, int L, int H, int Dh) {
+#if defined(__HIP_DEVICE_COMPILE__)
     const int t = blockIdx.x, h = blockIdx.y, e = threadIdx.x;
     if (t >= L || e >= Dh || Dh > 64) return;
     __shared__ float red[64];
@@ -5367,12 +5597,40 @@ __global__ void kernel_head_mha_bwd_D(const float* __restrict__ dout, const floa
         __syncthreads();
     }
     if (e == 0) Drow[(int64_t)t * H + h] = acc;
+#else
+    (void)Dh;
+    #pragma omp parallel for schedule(static)
+    for (int t = 0; t < L; ++t) {
+        float sc[3840];
+        for (int h = 0; h < H; ++h) {
+            const float* q = qkv + (int64_t)t * 3 * H * Dh + h * Dh;
+            const float inv8 = 1.0f / std::sqrt((float)Dh);
+            for (int s = 0; s < L; ++s) {
+                const float* k = qkv + (int64_t)s * 3 * H * Dh + H * Dh + h * Dh;
+                float dsum = 0.f;
+                for (int e = 0; e < Dh; ++e) dsum += q[e] * k[e];
+                sc[s] = dsum * inv8;
+            }
+            const float M = mrow[(int64_t)t * H + h], S = srow[(int64_t)t * H + h];
+            const float* dol = dout + (int64_t)t * H * Dh + h * Dh;
+            float acc = 0.f;
+            for (int s = 0; s < L; ++s) {
+                float inner = 0.f;
+                const float* v = qkv + (int64_t)s * 3 * H * Dh + 2 * H * Dh + h * Dh;
+                for (int e = 0; e < Dh; ++e) inner += dol[e] * v[e];
+                acc += expf(sc[s] - M) / S * inner;
+            }
+            Drow[(int64_t)t * H + h] = acc;
+        }
+    }
+#endif
 }
 
 __global__ void kernel_head_mha_bwd_dq(const float* __restrict__ dout, const float* __restrict__ qkv,
                                        const float* __restrict__ Drow, const float* __restrict__ mrow,
                                        const float* __restrict__ srow, float* __restrict__ dqkv,
                                        int L, int H, int Dh) {
+#if defined(__HIP_DEVICE_COMPILE__)
     const int t = blockIdx.x, h = blockIdx.y, e = threadIdx.x;
     if (t >= L || e >= Dh || Dh > 64) return;
     __shared__ float red[64];
@@ -5400,12 +5658,45 @@ __global__ void kernel_head_mha_bwd_dq(const float* __restrict__ dout, const flo
         __syncthreads();
     }
     dqkv[(int64_t)t * 3 * H * Dh + h * Dh + e] += acc;
+#else
+    (void)Dh;
+    #pragma omp parallel for schedule(static)
+    for (int t = 0; t < L; ++t) {
+        float sc[3840], inner[3840];
+        for (int h = 0; h < H; ++h) {
+            const float* q = qkv + (int64_t)t * 3 * H * Dh + h * Dh;
+            const float inv8 = 1.0f / std::sqrt((float)Dh);
+            for (int s = 0; s < L; ++s) {
+                const float* k = qkv + (int64_t)s * 3 * H * Dh + H * Dh + h * Dh;
+                float dsum = 0.f;
+                for (int e = 0; e < Dh; ++e) dsum += q[e] * k[e];
+                sc[s] = dsum * inv8;
+            }
+            const float M = mrow[(int64_t)t * H + h], S = srow[(int64_t)t * H + h];
+            const float Dt = Drow[(int64_t)t * H + h];
+            const float* dol = dout + (int64_t)t * H * Dh + h * Dh;
+            for (int s = 0; s < L; ++s) {
+                const float* v = qkv + (int64_t)s * 3 * H * Dh + 2 * H * Dh + h * Dh;
+                float dsum = 0.f;
+                for (int e = 0; e < Dh; ++e) dsum += dol[e] * v[e];
+                inner[s] = expf(sc[s] - M) / S * (dsum - Dt) * inv8;
+            }
+            for (int e = 0; e < Dh; ++e) {
+                float acc = 0.f;
+                for (int s = 0; s < L; ++s)
+                    acc += inner[s] * qkv[(int64_t)s * 3 * H * Dh + H * Dh + h * Dh + e];
+                dqkv[(int64_t)t * 3 * H * Dh + h * Dh + e] += acc;
+            }
+        }
+    }
+#endif
 }
 
 __global__ void kernel_head_mha_bwd_dk(const float* __restrict__ dout, const float* __restrict__ qkv,
                                        const float* __restrict__ Drow, const float* __restrict__ mrow,
                                        const float* __restrict__ srow, float* __restrict__ dqkv,
                                        int L, int H, int Dh) {
+#if defined(__HIP_DEVICE_COMPILE__)
     const int s = blockIdx.x, h = blockIdx.y, e = threadIdx.x;
     if (s >= L || e >= Dh || Dh > 64) return;
     __shared__ float red[64];
@@ -5428,11 +5719,40 @@ __global__ void kernel_head_mha_bwd_dk(const float* __restrict__ dout, const flo
         __syncthreads();
     }
     dqkv[(int64_t)s * 3 * H * Dh + H * Dh + h * Dh + e] += acc;
+#else
+    (void)Dh;
+    #pragma omp parallel for schedule(static)
+    for (int s = 0; s < L; ++s) {
+        float acc[64];
+        for (int h = 0; h < H; ++h) {
+            const float* k = qkv + (int64_t)s * 3 * H * Dh + H * Dh + h * Dh;
+            const float inv8 = 1.0f / std::sqrt((float)Dh);
+            for (int e = 0; e < Dh; ++e) acc[e] = 0.f;
+            for (int t = 0; t < L; ++t) {
+                const float* q = qkv + (int64_t)t * 3 * H * Dh + h * Dh;
+                float dsum = 0.f;
+                for (int e = 0; e < Dh; ++e) dsum += q[e] * k[e];
+                const float M = mrow[(int64_t)t * H + h], S = srow[(int64_t)t * H + h];
+                const float p = expf(dsum * inv8 - M) / S;
+                const float* dol = dout + (int64_t)t * H * Dh + h * Dh;
+                const float* v = qkv + (int64_t)s * 3 * H * Dh + 2 * H * Dh + h * Dh;
+                float inner = 0.f;
+                for (int e = 0; e < Dh; ++e) inner += dol[e] * v[e];
+                const float Dl = Drow[(int64_t)t * H + h];
+                const float ds = p * (inner - Dl) * inv8;
+                for (int e = 0; e < Dh; ++e) acc[e] += ds * q[e];
+            }
+            for (int e = 0; e < Dh; ++e)
+                dqkv[(int64_t)s * 3 * H * Dh + H * Dh + h * Dh + e] += acc[e];
+        }
+    }
+#endif
 }
 
 __global__ void kernel_head_mha_bwd_dv(const float* __restrict__ dout, const float* __restrict__ qkv,
                                        const float* __restrict__ mrow, const float* __restrict__ srow,
                                        float* __restrict__ dqkv, int L, int H, int Dh) {
+#if defined(__HIP_DEVICE_COMPILE__)
     const int s = blockIdx.x, h = blockIdx.y, e = threadIdx.x;
     if (s >= L || e >= Dh || Dh > 64) return;
     __shared__ float red[64];
@@ -5449,6 +5769,28 @@ __global__ void kernel_head_mha_bwd_dv(const float* __restrict__ dout, const flo
         __syncthreads();
     }
     dqkv[(int64_t)s * 3 * H * Dh + 2 * H * Dh + h * Dh + e] += acc;
+#else
+    (void)Dh;
+    #pragma omp parallel for schedule(static)
+    for (int s = 0; s < L; ++s) {
+        for (int h = 0; h < H; ++h) {
+            const float* k = qkv + (int64_t)s * 3 * H * Dh + H * Dh + h * Dh;
+            const float inv8 = 1.0f / std::sqrt((float)Dh);
+            for (int e = 0; e < Dh; ++e) {
+                float acc = 0.f;
+                for (int t = 0; t < L; ++t) {
+                    const float* q = qkv + (int64_t)t * 3 * H * Dh + h * Dh;
+                    float dsum = 0.f;
+                    for (int e2 = 0; e2 < Dh; ++e2) dsum += q[e2] * k[e2];
+                    const float M = mrow[(int64_t)t * H + h], S = srow[(int64_t)t * H + h];
+                    const float p = expf(dsum * inv8 - M) / S;
+                    acc += p * dout[(int64_t)t * H * Dh + h * Dh + e];
+                }
+                dqkv[(int64_t)s * 3 * H * Dh + 2 * H * Dh + h * Dh + e] += acc;
+            }
+        }
+    }
+#endif
 }
 
 int run_laya_queue_mode(TrainerCLIOptions& cli);
@@ -6047,6 +6389,16 @@ inline void x3d_l3_resident_q4_0_forward(
 }
 
 
+// v1.5.2 (Q12): fail fast in userspace BEFORE launching bad GPU packets —
+// this is the invariant that prevents amdgpu wedges (reboot-grade failures).
+#define TRAINER_RT_ASSERT(cond, msg, ...) do { \
+    if (__builtin_expect(!(cond), 0)) { \
+        std::fprintf(stderr, "[FATAL INVARIANT %s:%d] " msg "\n", __FILE__, __LINE__, ##__VA_ARGS__); \
+        std::fflush(stderr); \
+        std::_Exit(2); \
+    } \
+} while (0)
+
 inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
     using namespace laya_queue;
     std::cout << "========================================================================\n";
@@ -6062,7 +6414,67 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
     const int D = model_desc.d_model, H_q = model_desc.num_q_heads, H_kv = model_desc.num_kv_heads;
     const int Dh = D / H_q, D_kv = H_kv * Dh, M_ffn = model_desc.ffn_hidden_dim;
     const int nb_D = D / 32, nb_M = M_ffn / 32;
-    const int BT = cli.batch_tokens;
+    // ---- v1.5.2 Phase A/B: residency plan + VRAM-budgeted BT ----------------
+    {
+        struct rlimit rl{};
+        if (getrlimit(RLIMIT_MEMLOCK, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY)
+            std::cout << "[queue] RLIMIT_MEMLOCK soft limit: " << rl.rlim_cur << " bytes\n";
+    }
+#if defined(__HIPCC__)
+    {
+        hipDeviceProp_t prop{};
+        if (hipGetDeviceProperties(&prop, 0) == hipSuccess &&
+            std::strncmp(prop.gcnArchName, "gfx1030", 7) != 0 &&
+            getenv("TRAINER_ALLOW_ANY_GPU") == nullptr) {
+            std::cerr << "[queue] expected gfx1030 (RX 6800), got agent '" << prop.gcnArchName
+                      << "'. Set HIP_VISIBLE_DEVICES=0 or TRAINER_ALLOW_ANY_GPU=1 to override.\n";
+            return 2;
+        }
+    }
+#endif
+    size_t free_b = 0, total_b = 0;
+    hipMemGetInfo(&free_b, &total_b);
+    auto mbytes = [](size_t blocks, FrozenWeightDtype dt) {
+        return blocks * (dt == FROZEN_Q8_0 ? sizeof(block_q8_0) : sizeof(block_q4_0));
+    };
+    size_t bQ = size_t(D) * nb_D, bK = size_t(D_kv) * nb_D, bV = size_t(D_kv) * nb_D;
+    size_t bO = size_t(D) * nb_D, bG = size_t(M_ffn) * nb_D, bU = size_t(M_ffn) * nb_D;
+    size_t bDown = size_t(D) * nb_M;
+    // v1.5.2 (Q2c): slab layout = per-tensor align256 offsets; a layer's
+    // stride is the SUM of its aligned tensors (aligning only the layer sum
+    // let the last tensor bleed into the next layer's first tensor).
+    auto a256 = [](size_t x) { return (x + size_t(255)) & ~size_t(255); };
+    const size_t lq = a256(mbytes(bQ, model_desc.w_q_dtype));
+    const size_t lk = a256(mbytes(bK, model_desc.w_k_dtype));
+    const size_t lv = a256(mbytes(bV, model_desc.w_v_dtype));
+    const size_t lo = a256(mbytes(bO, model_desc.w_o_dtype));
+    const size_t lg = a256(mbytes(bG, model_desc.w_gate_dtype));
+    const size_t lu = a256(mbytes(bU, model_desc.w_up_dtype));
+    const size_t ld = a256(mbytes(bDown, model_desc.w_down_dtype));
+    size_t layer_bytes = lq + lk + lv + lo + lg + lu + ld;
+    size_t B_weights = size_t(num_layers) * layer_bytes;
+    size_t B_guard = std::max(size_t(1536) << 20, total_b / 10);
+    size_t B_param_opt = size_t(256) << 20;  // LoRA + head + AdamW m/v reserve
+    const size_t C_tok = 239616, C_meta = 64;
+    const size_t BT_cap = 16384;  // 32k+ requires the full size_t kernel-index audit
+    size_t BT_raw_res = (free_b > B_guard + B_param_opt + B_weights)
+                      ? (free_b - B_guard - B_param_opt - B_weights) / (C_tok + C_meta) : 0;
+    size_t BT_raw_str = (free_b > B_guard + B_param_opt + 2 * layer_bytes)
+                      ? (free_b - B_guard - B_param_opt - 2 * layer_bytes) / (C_tok + C_meta) : 0;
+    size_t BT_raw = std::max(BT_raw_res, BT_raw_str);
+    bool is_resident = BT_raw_res >= BT_raw_str;
+    // v1.5.2: test knob — exercise the Q2(b) streaming fallback without a
+    // VRAM-emptying second process.
+    if (getenv("TRAINER_FORCE_STREAMING") != nullptr) is_resident = false;
+    const size_t BT_floor = size_t(cli.batch_tokens > 0 ? cli.batch_tokens : 4096);
+    size_t chosen_bt = std::min(BT_cap, std::max(BT_floor, (BT_raw / 256) * 256));
+    if (chosen_bt < BT_floor) chosen_bt = BT_floor;
+    is_resident = is_resident && (B_weights + C_tok * chosen_bt <= free_b - B_guard);
+    const int BT = int(chosen_bt);
+    std::cout << "[queue] residency: " << (is_resident ? "RESIDENT (weights in VRAM)" : "STREAMING (weights in host RAM)")
+              << " | weights " << (B_weights >> 20) << " MiB | guard " << (B_guard >> 20)
+              << " MiB | free " << (free_b >> 20) << " MiB | BT=" << BT
+              << " (floor " << BT_floor << ", cap " << BT_cap << ")\n";
     std::vector<LayerScheduleType> layer_sched = model_desc.get_parsed_schedule();
     std::cout << "[queue] " << model_desc.model_name << " L=" << num_layers << " D=" << D
               << " lr=" << cli.lr << " epochs=" << cli.epochs << " batch_tokens=" << BT << "\n";
@@ -6139,6 +6551,14 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
         std::cerr << "[v1.5] pinned emb stage alloc failed\n";
         exit(3);
     }
+    // v1.5.2 (Q10): pinned source for EVERY per-batch H2D. The uploads are
+    // synchronous (hipMemcpy), so one staging buffer is reused sequentially
+    // for ids/cu_seqlens/tqt/mpos without any in-flight-DMA overlap.
+    int* meta_stage = nullptr;
+    if (hipHostMalloc(&meta_stage, (size_t(BT) + 2) * sizeof(int), hipHostMallocDefault) != hipSuccess) {
+        std::cerr << "[v1.5.2] pinned meta stage alloc failed\n";
+        exit(3);
+    }
     GpuBuf<float> d_emb_norm(D), d_final_norm(D);
     hipMemcpy(d_emb_norm.data, emb_norm_w.data(), 4 * D, hipMemcpyHostToDevice);
     hipMemcpy(d_final_norm.data, final_norm_w.data(), 4 * D, hipMemcpyHostToDevice);
@@ -6161,6 +6581,58 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
 
     GPUWeightStreamStaging gpu_staging;
     gpu_staging.allocate(model_desc, BT);
+
+    // ---- v1.5.2 Phase A: resident-first weight slab --------------------------
+    // One monolithic VRAM slab (256B-aligned per-tensor offsets) holding ALL
+    // frozen layer weights: zero per-batch PCIe streaming when the model
+    // fits. Q2(b): one pre-flight-checked monolithic hipMalloc attempt; on
+    // failure clear HIP state and fall back cleanly to streaming — never an
+    // OOM-retry loop (the ROCr VMM churn path behind the zeroed-buffer bug).
+    DeviceBuffer<char> weight_slab;
+    if (is_resident) {
+        size_t total = B_weights;
+        void* slab_p = nullptr;
+        if (hipMalloc(&slab_p, total) != hipSuccess) {
+            (void)hipGetLastError();  // clear error state before the fallback path
+            std::cout << "[queue] weight slab alloc (" << (total >> 20)
+                      << " MiB) failed -> STREAMING fallback\n";
+            is_resident = false;
+        } else {
+            weight_slab.set_view(slab_p, total);
+            weight_slab.owned = true;  // hipFree on normal return (teardown rule)
+            gpu_staging.resident_weights = true;
+            gpu_staging.res_layers.resize(size_t(num_layers) * 7);
+            for (int l = 0; l < num_layers; ++l) {
+                const HostGGUFLayerWeights& hw = host_layers[l];
+                size_t off = size_t(l) * layer_bytes;
+                DeviceFrozenGGUFMatrix& mq = gpu_staging.res_layers[size_t(l) * 7 + 0];
+                DeviceFrozenGGUFMatrix& mk = gpu_staging.res_layers[size_t(l) * 7 + 1];
+                DeviceFrozenGGUFMatrix& mv = gpu_staging.res_layers[size_t(l) * 7 + 2];
+                DeviceFrozenGGUFMatrix& mo = gpu_staging.res_layers[size_t(l) * 7 + 3];
+                DeviceFrozenGGUFMatrix& mg = gpu_staging.res_layers[size_t(l) * 7 + 4];
+                DeviceFrozenGGUFMatrix& mu = gpu_staging.res_layers[size_t(l) * 7 + 5];
+                DeviceFrozenGGUFMatrix& md = gpu_staging.res_layers[size_t(l) * 7 + 6];
+                mq.bind_view(static_cast<char*>(slab_p) + off, bQ, model_desc.w_q_dtype); off += lq;
+                mk.bind_view(static_cast<char*>(slab_p) + off, bK, model_desc.w_k_dtype); off += lk;
+                mv.bind_view(static_cast<char*>(slab_p) + off, bV, model_desc.w_v_dtype); off += lv;
+                mo.bind_view(static_cast<char*>(slab_p) + off, bO, model_desc.w_o_dtype); off += lo;
+                mg.bind_view(static_cast<char*>(slab_p) + off, bG, model_desc.w_gate_dtype); off += lg;
+                mu.bind_view(static_cast<char*>(slab_p) + off, bU, model_desc.w_up_dtype); off += lu;
+                md.bind_view(static_cast<char*>(slab_p) + off, bDown, model_desc.w_down_dtype);
+                mq.copy_from_host(hw.w_q);
+                mk.copy_from_host(hw.w_k);
+                mv.copy_from_host(hw.w_v);
+                mo.copy_from_host(hw.w_o);
+                mg.copy_from_host(hw.w_gate);
+                mu.copy_from_host(hw.w_up);
+                md.copy_from_host(hw.w_down);
+            }
+            hipDeviceSynchronize();
+            std::cout << "[queue] resident slab: " << (total >> 20) << " MiB loaded ("
+                      << (size_t(num_layers) * 7) << " tensors, stride " << (layer_bytes >> 20)
+                      << " MiB/layer)\n";
+        }
+    }
     Arena enc_arena(size_t(BT) * 86016u + (1u << 20));
     GpuBuf<float> xa(enc_arena.slice<float>(BT * D), BT * D), xb(enc_arena.slice<float>(BT * D), BT * D), xn(enc_arena.slice<float>(BT * D), BT * D);
     GpuBuf<float> ql(enc_arena.slice<float>(BT * D), BT * D), kl(enc_arena.slice<float>(BT * D_kv), BT * D_kv), vl(enc_arena.slice<float>(BT * D_kv), BT * D_kv);
@@ -6175,12 +6647,14 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
     auto encode = [&](const std::vector<int>& ids, const std::vector<int>& cu) {
         int T = int(ids.size()), B = int(cu.size()) - 1, S_len = 0;
         for (int i = 0; i < B; ++i) S_len = std::max(S_len, cu[i + 1] - cu[i]);
-        hipMemcpy(d_ids.data, ids.data(), T * 4, hipMemcpyHostToDevice);
-        hipMemcpy(d_cu.data, cu.data(), (B + 1) * 4, hipMemcpyHostToDevice);
+        std::memcpy(meta_stage, ids.data(), size_t(T) * sizeof(int));
+        hipMemcpy(d_ids.data, meta_stage, size_t(T) * sizeof(int), hipMemcpyHostToDevice);
+        std::memcpy(meta_stage, cu.data(), size_t(B + 1) * sizeof(int));
+        hipMemcpy(d_cu.data, meta_stage, size_t(B + 1) * sizeof(int), hipMemcpyHostToDevice);
         for (int t = 0; t < T; ++t)
             std::memcpy(emb_stage + size_t(t) * D, emb_host.data() + size_t(ids[t]) * D, size_t(D) * 4);
         hipMemcpy(xa.data, emb_stage, size_t(T) * D * 4, hipMemcpyHostToDevice);
-        kernel_layernorm_fwd<<<T, 64>>>(xa.data, d_emb_norm.data, nullptr, xb.data, emn.data, ers.data, T, D, 1e-5f);
+        HIP_LAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),xa.data, d_emb_norm.data, nullptr, xb.data, emn.data, ers.data, T, D, 1e-5f);
         hipDeviceSynchronize();
         float* xin = xb.data;
         float* xout = xa.data;
@@ -6191,15 +6665,15 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
             bool loc = (layer_sched[l] == LAYER_ATTN_LOCAL);
             float theta = loc ? model_desc.local_rope_theta : model_desc.rope_theta;
             int win = loc ? model_desc.attention_window_size : 0;
-            if (has_anw[l]) kernel_layernorm_fwd<<<T, 64>>>(xin, d_anw[l].data, nullptr, xn.data, emn.data, ers.data, T, D, 1e-5f);
+            if (has_anw[l]) HIP_LAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),xin, d_anw[l].data, nullptr, xn.data, emn.data, ers.data, T, D, 1e-5f);
             else HIP_LAUNCH(kernel_vector_copy, dim3(div_ceil(T * D, 64)), dim3(64), xn.data, xin, T * D);
             HIP_LAUNCH(kernel_quantize_fp32_to_q8_1, dim3(div_ceil(T * nb_D, 64)), dim3(64), xn.data, q8D.data, T * nb_D);
             HIP_LAUNCH(kernel_gguf_forward_dp4a, dim3(div_ceil(D, 32), T), dim3(32, 1),
-                       gpu_staging.d_w_q.ptr(), q8D.data, ql.data, T, D, nb_D, gpu_staging.d_w_q.is_q4_0());
+                       gpu_staging.mat_for(l, 0).ptr(), q8D.data, ql.data, T, D, nb_D, gpu_staging.mat_for(l, 0).is_q4_0());
             HIP_LAUNCH(kernel_gguf_forward_dp4a, dim3(div_ceil(D_kv, 32), T), dim3(32, 1),
-                       gpu_staging.d_w_k.ptr(), q8D.data, kl.data, T, D_kv, nb_D, gpu_staging.d_w_k.is_q4_0());
+                       gpu_staging.mat_for(l, 1).ptr(), q8D.data, kl.data, T, D_kv, nb_D, gpu_staging.mat_for(l, 1).is_q4_0());
             HIP_LAUNCH(kernel_gguf_forward_dp4a, dim3(div_ceil(D_kv, 32), T), dim3(32, 1),
-                       gpu_staging.d_w_v.ptr(), q8D.data, vl.data, T, D_kv, nb_D, gpu_staging.d_w_v.is_q4_0());
+                       gpu_staging.mat_for(l, 2).ptr(), q8D.data, vl.data, T, D_kv, nb_D, gpu_staging.mat_for(l, 2).is_q4_0());
             int qp = T * H_q * (Dh / 2), kp = T * H_kv * (Dh / 2);
             HIP_LAUNCH(kernel_rope_forward, dim3(div_ceil(qp, 64)), dim3(64), ql.data, qr.data, d_cu.data, T, B, S_len, H_q, Dh, theta);
             HIP_LAUNCH(kernel_rope_forward, dim3(div_ceil(kp, 64)), dim3(64), kl.data, kr.data, d_cu.data, T, B, S_len, H_kv, Dh, theta);
@@ -6208,24 +6682,24 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
             if (getenv("V14DBG")) { hipDeviceSynchronize(); fprintf(stderr, "[dbg] layer %d attn ok\n", l); }
             HIP_LAUNCH(kernel_quantize_fp32_to_q8_1, dim3(div_ceil(T * nb_D, 64)), dim3(64), ao.data, q8D.data, T * nb_D);
             HIP_LAUNCH(kernel_gguf_forward_dp4a, dim3(div_ceil(D, 32), T), dim3(32, 1),
-                       gpu_staging.d_w_o.ptr(), q8D.data, etmp.data, T, D, nb_D, gpu_staging.d_w_o.is_q4_0());
+                       gpu_staging.mat_for(l, 3).ptr(), q8D.data, etmp.data, T, D, nb_D, gpu_staging.mat_for(l, 3).is_q4_0());
             HIP_LAUNCH(kernel_vector_add, dim3(div_ceil(T * D, 64)), dim3(64), xout, xin, etmp.data, T * D);
-            if (has_fnw[l]) kernel_layernorm_fwd<<<T, 64>>>(xout, d_fnw[l].data, nullptr, xn.data, emn.data, ers.data, T, D, 1e-5f);
+            if (has_fnw[l]) HIP_LAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),xout, d_fnw[l].data, nullptr, xn.data, emn.data, ers.data, T, D, 1e-5f);
             else HIP_LAUNCH(kernel_vector_copy, dim3(div_ceil(T * D, 64)), dim3(64), xn.data, xout, T * D);
             HIP_LAUNCH(kernel_quantize_fp32_to_q8_1, dim3(div_ceil(T * nb_D, 64)), dim3(64), xn.data, q8D.data, T * nb_D);
             HIP_LAUNCH(kernel_gguf_forward_dp4a, dim3(div_ceil(M_ffn, 32), T), dim3(32, 1),
-                       gpu_staging.d_w_gate.ptr(), q8D.data, fa.data, T, M_ffn, nb_D, gpu_staging.d_w_gate.is_q4_0());
+                       gpu_staging.mat_for(l, 4).ptr(), q8D.data, fa.data, T, M_ffn, nb_D, gpu_staging.mat_for(l, 4).is_q4_0());
             HIP_LAUNCH(kernel_gguf_forward_dp4a, dim3(div_ceil(M_ffn, 32), T), dim3(32, 1),
-                       gpu_staging.d_w_up.ptr(), q8D.data, fb.data, T, M_ffn, nb_D, gpu_staging.d_w_up.is_q4_0());
+                       gpu_staging.mat_for(l, 5).ptr(), q8D.data, fb.data, T, M_ffn, nb_D, gpu_staging.mat_for(l, 5).is_q4_0());
             HIP_LAUNCH(kernel_geglu_forward, dim3(div_ceil(T * M_ffn, 64)), dim3(64), fa.data, fb.data, fg.data, T * M_ffn);
             HIP_LAUNCH(kernel_quantize_fp32_to_q8_1, dim3(div_ceil(T * nb_M, 64)), dim3(64), fg.data, q8M.data, T * nb_M);
             HIP_LAUNCH(kernel_gguf_forward_dp4a, dim3(div_ceil(D, 32), T), dim3(32, 1),
-                       gpu_staging.d_w_down.ptr(), q8M.data, etmp.data, T, D, nb_M, gpu_staging.d_w_down.is_q4_0());
+                       gpu_staging.mat_for(l, 6).ptr(), q8M.data, etmp.data, T, D, nb_M, gpu_staging.mat_for(l, 6).is_q4_0());
             HIP_LAUNCH(kernel_vector_add, dim3(div_ceil(T * D, 64)), dim3(64), xout, xout, etmp.data, T * D);
             std::swap(xin, xout);
         }
         hipDeviceSynchronize();
-        kernel_layernorm_fwd<<<T, 64>>>(xin, d_final_norm.data, nullptr, xn.data, emn.data, ers.data, T, D, 1e-5f);
+        HIP_LAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),xin, d_final_norm.data, nullptr, xn.data, emn.data, ers.data, T, D, 1e-5f);
         hipDeviceSynchronize();
         return xn.data;
     };
@@ -6358,29 +6832,40 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
         std::vector<int> cu, tqt, gp_, gv, qt, ocu;
         build_meta(ds, sp, cu, tqt, gp_, gv, qt, ocu);
         int M = int(gp_.size()), Bq = int(gv.size());
-        // v1.5.1: enforce capacity BEFORE any H2D upload (the uploads are the
-        // overflow vector; make_batches already validated per-sequence).
-        if (T > BT || B + 1 > BT + 2 || M > BT) {
-            std::cerr << "[queue] batch exceeds --batch-tokens capacity (T=" << T
-                      << ", B=" << B << ", M=" << M << ", BT=" << BT << ")\n";
-            exit(2);
-        }
-        for (int b = 0; b < B; ++b)
-            if (cu[b + 1] - cu[b] > 3840) {
-                std::cerr << "[queue] sequence longer than 3840 tokens unsupported (shared softmax buffer sc[3840])\n";
-                exit(2);
-            }
-        if (T > 0) hipMemcpy(d_tqt.data, tqt.data(), size_t(T) * sizeof(int), hipMemcpyHostToDevice);
-        if (M > 0) hipMemcpy(d_mpos.data, gp_.data(), size_t(M) * sizeof(int), hipMemcpyHostToDevice);
-        // v1.5: Pcache removed — probs recomputed in the backward kernels
         std::vector<int> ids(ds.input_token_ids.begin() + sp.t0, ds.input_token_ids.begin() + sp.t1);
+        // v1.5.2 (Q12): host-side envelope scan — catches every data-dependent
+        // OOB gather/scatter index before a single GPU packet enters the ring.
+        TRAINER_RT_ASSERT(T > 0 && T <= BT, "batch T=%d exceeds BT=%d", T, BT);
+        TRAINER_RT_ASSERT(B > 0 && B + 1 <= BT + 2, "batch B=%d exceeds BT=%d", B, BT);
+        TRAINER_RT_ASSERT(M >= 0 && M <= BT, "markers M=%d exceed BT=%d", M, BT);
+        TRAINER_RT_ASSERT(!cu.empty() && cu.front() == 0 && cu.back() == T,
+                          "cu_seqlens inconsistent with T=%d", T);
+        for (int b2 = 0; b2 < B; ++b2) {
+            int Ls = cu[b2 + 1] - cu[b2];
+            TRAINER_RT_ASSERT(Ls > 0 && Ls <= 3840, "seq %d len=%d exceeds the 3840-token cap", b2, Ls);
+        }
+        for (int t2 = 0; t2 < T; ++t2)
+            TRAINER_RT_ASSERT((unsigned)ids[t2] < (unsigned)model_desc.vocab_size,
+                              "token id %d out of vocab at t=%d", ids[t2], t2);
+        for (int m2 = 0; m2 < M; ++m2)
+            TRAINER_RT_ASSERT(gp_[m2] >= 0 && gp_[m2] < T,
+                              "marker pos %d out of range at m=%d (T=%d)", gp_[m2], m2, T);
+        if (T > 0) {
+            std::memcpy(meta_stage, tqt.data(), size_t(T) * sizeof(int));
+            hipMemcpy(d_tqt.data, meta_stage, size_t(T) * sizeof(int), hipMemcpyHostToDevice);
+        }
+        if (M > 0) {
+            std::memcpy(meta_stage, gp_.data(), size_t(M) * sizeof(int));
+            hipMemcpy(d_mpos.data, meta_stage, size_t(M) * sizeof(int), hipMemcpyHostToDevice);
+        }
+        // v1.5: Pcache removed — probs recomputed in the backward kernels
         if (getenv("V14DBG")) fprintf(stderr, "[dbg] batch T=%d B=%d M=%d: encoding...\n", T, B, M);
         float* enc = encode(ids, cu);
         if (getenv("V14DBG")) fprintf(stderr, "[dbg] encode done\n");
 
         // forward: r0 = enc + type_emb
-        kernel_vector_copy<<<div_ceil(T * D, 64), 64>>>(r0.data, enc, T * D);
-        kernel_add_qtype_emb<<<div_ceil(T * D, 64), 64>>>(r0.data, head.get("type_emb.weight")->w.data, d_tqt.data, T, D);
+        HIP_LAUNCH(kernel_vector_copy, dim3(div_ceil(T * D, 64)), dim3(64),r0.data, enc, T * D);
+        HIP_LAUNCH(kernel_add_qtype_emb, dim3(div_ceil(T * D, 64)), dim3(64),r0.data, head.get("type_emb.weight")->w.data, d_tqt.data, T, D);
         float* res = r0.data;
         float *h_a = h1.data, *h_b = h2.data;
         float *L1m = m1a.data, *L1r = r1a.data, *L2m = m2a.data, *L2r = r2a.data;
@@ -6390,7 +6875,7 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
             float* out_r = (l == 0) ? h_a : h_b;
             float* ln1m = (l == 0) ? L1m : L1mb, *ln1r = (l == 0) ? L1r : L1rb;
             float* ln2m = (l == 0) ? L2m : L2mb, *ln2r = (l == 0) ? L2r : L2rb;
-            kernel_layernorm_fwd<<<T, 64>>>(res, head.get(p + "norm1.weight")->w.data, head.get(p + "norm1.bias")->w.data,
+            HIP_LAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),res, head.get(p + "norm1.weight")->w.data, head.get(p + "norm1.bias")->w.data,
                                             xn1.data, ln1m, ln1r, T, D, 1e-5f);
             HIP_LAUNCH(kernel_dense_gemm_forward_fdot2, dim3(div_ceil(3 * D, 32), T), dim3(32, 1),
                        xn1.data, head.get(p + "self_attn.in_proj.weight")->w.data,
@@ -6399,7 +6884,7 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
             for (int b = 0; b < B; ++b) {
                 int L = cu[b + 1] - cu[b];
                 if (L <= 1) continue;
-                kernel_head_mha_fwd<<<dim3(L, H_q), 64>>>(qkv.data + int64_t(cu[b]) * 3 * D,
+                HIP_LAUNCH(kernel_head_mha_fwd, dim3(dim3(L, H_q)), dim3(64),qkv.data + int64_t(cu[b]) * 3 * D,
                                                           attn.data + int64_t(cu[b]) * D,
                                                           Mrow.data + int64_t(cu[b]) * H_q,
                                                           Srow.data + int64_t(cu[b]) * H_q,
@@ -6409,8 +6894,8 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
                        attn.data, head.get(p + "self_attn.out_proj.weight")->w.data,
                        head.get(p + "self_attn.out_proj.bias")->w.data, attnp.data, T, D, D);
             HIP_LAUNCH(kernel_vector_add, dim3(div_ceil(T * D, 64)), dim3(64), out_r, res, attnp.data, T * D);
-            kernel_vector_copy<<<div_ceil(T * D, 64), 64>>>((l == 0) ? n2in_a.data : n2in_b.data, out_r, T * D);
-            kernel_layernorm_fwd<<<T, 64>>>(out_r, head.get(p + "norm2.weight")->w.data, head.get(p + "norm2.bias")->w.data,
+            HIP_LAUNCH(kernel_vector_copy, dim3(div_ceil(T * D, 64)), dim3(64),(l == 0) ? n2in_a.data : n2in_b.data, out_r, T * D);
+            HIP_LAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),out_r, head.get(p + "norm2.weight")->w.data, head.get(p + "norm2.bias")->w.data,
                                             xn2.data, ln2m, ln2r, T, D, 1e-5f);
             HIP_LAUNCH(kernel_dense_gemm_forward_fdot2, dim3(div_ceil(4 * D, 32), T), dim3(32, 1),
                        xn2.data, head.get(p + "linear1.weight")->w.data, head.get(p + "linear1.bias")->w.data, f1.data, T, D, 4 * D);
@@ -6420,8 +6905,8 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
             HIP_LAUNCH(kernel_vector_add, dim3(div_ceil(T * D, 64)), dim3(64), out_r, out_r, f2.data, T * D);
             res = out_r;
         }
-        kernel_gather_rows<<<div_ceil(M * D, 64), 64>>>(res, d_mpos.data, mhid.data, M, D);
-        kernel_layernorm_fwd<<<M, 64>>>(mhid.data, head.get("scorer.0.weight")->w.data, head.get("scorer.0.bias")->w.data,
+        HIP_LAUNCH(kernel_gather_rows, dim3(div_ceil(M * D, 64)), dim3(64),res, d_mpos.data, mhid.data, M, D);
+        HIP_LAUNCH(kernel_layernorm_fwd, dim3(M), dim3(64),mhid.data, head.get("scorer.0.weight")->w.data, head.get("scorer.0.bias")->w.data,
                                         sn.data, mm.data, rr.data, M, D, 1e-5f);
         HIP_LAUNCH(kernel_dense_gemm_forward_fdot2, dim3(div_ceil(D, 32), M), dim3(32, 1),
                    sn.data, head.get("scorer.1.weight")->w.data, head.get("scorer.1.bias")->w.data, s1v.data, M, D, D);
@@ -6460,7 +6945,7 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
         HIP_LAUNCH(kernel_layernorm_bwd_wb, dim3(div_ceil(D, 64)), dim3(64),
                    sn.data, mhid.data, mm.data, rr.data, head.get("scorer.0.weight")->g.data, head.get("scorer.0.bias")->g.data, M, D);
         hipMemsetAsync(G.data, 0, G.bytes(), 0);
-        kernel_add_rows<<<div_ceil(M * D, 64), 64>>>(G.data, dsc.data, d_mpos.data, M, D);
+        HIP_LAUNCH(kernel_add_rows, dim3(div_ceil(M * D, 64)), dim3(64),G.data, dsc.data, d_mpos.data, M, D);
         // head layers in reverse; G = grad wrt layer output; result = grad wrt layer input
         for (int l = 1; l >= 0; --l) {
             std::string p = "head.layers." + std::to_string(l) + ".";
@@ -6475,7 +6960,7 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
             // from the intact layer-0 input and the saved n2in_a before the
             // backward consumes them.
             if (l == 0) {
-                kernel_layernorm_fwd<<<T, 64>>>(res_in, head.get(p + "norm1.weight")->w.data,
+                HIP_LAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),res_in, head.get(p + "norm1.weight")->w.data,
                                                 head.get(p + "norm1.bias")->w.data,
                                                 xn1.data, lnm1, lnrl, T, D, 1e-5f);
                 HIP_LAUNCH(kernel_dense_gemm_forward_fdot2, dim3(div_ceil(3 * D, 32), T), dim3(32, 1),
@@ -6485,14 +6970,14 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
                 for (int b = 0; b < B; ++b) {
                     int L = cu[b + 1] - cu[b];
                     if (L <= 1) continue;
-                    kernel_head_mha_fwd<<<dim3(L, H_q), 64>>>(qkv.data + int64_t(cu[b]) * 3 * D,
+                    HIP_LAUNCH(kernel_head_mha_fwd, dim3(dim3(L, H_q)), dim3(64),qkv.data + int64_t(cu[b]) * 3 * D,
                                                               attn.data + int64_t(cu[b]) * D,
                                                               Mrow.data + int64_t(cu[b]) * H_q,
                                                               Srow.data + int64_t(cu[b]) * H_q,
                                                               L, H_q, Dh);
                 }
                 hipDeviceSynchronize();
-                kernel_layernorm_fwd<<<T, 64>>>(n2in_a.data, head.get(p + "norm2.weight")->w.data,
+                HIP_LAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),n2in_a.data, head.get(p + "norm2.weight")->w.data,
                                                 head.get(p + "norm2.bias")->w.data,
                                                 xn2.data, m2, r2, T, D, 1e-5f);
                 HIP_LAUNCH(kernel_dense_gemm_forward_fdot2, dim3(div_ceil(4 * D, 32), T), dim3(32, 1),
@@ -6540,10 +7025,10 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
                 const float* Mrowb = Mrow.data + int64_t(cu[b]) * H_q;
                 const float* Srowb = Srow.data + int64_t(cu[b]) * H_q;
                 dim3 g(L, H_q);
-                kernel_head_mha_bwd_D<<<g, 64>>>(dout, qkvb, Drowb, Mrowb, Srowb, L, H_q, Dh);
-                kernel_head_mha_bwd_dq<<<g, 64>>>(dout, qkvb, Drowb, Mrowb, Srowb, dqkvb, L, H_q, Dh);
-                kernel_head_mha_bwd_dk<<<g, 64>>>(dout, qkvb, Drowb, Mrowb, Srowb, dqkvb, L, H_q, Dh);
-                kernel_head_mha_bwd_dv<<<g, 64>>>(dout, qkvb, Mrowb, Srowb, dqkvb, L, H_q, Dh);
+                HIP_LAUNCH(kernel_head_mha_bwd_D, dim3(g), dim3(64),dout, qkvb, Drowb, Mrowb, Srowb, L, H_q, Dh);
+                HIP_LAUNCH(kernel_head_mha_bwd_dq, dim3(g), dim3(64),dout, qkvb, Drowb, Mrowb, Srowb, dqkvb, L, H_q, Dh);
+                HIP_LAUNCH(kernel_head_mha_bwd_dk, dim3(g), dim3(64),dout, qkvb, Drowb, Mrowb, Srowb, dqkvb, L, H_q, Dh);
+                HIP_LAUNCH(kernel_head_mha_bwd_dv, dim3(g), dim3(64),dout, qkvb, Mrowb, Srowb, dqkvb, L, H_q, Dh);
             }
             hipDeviceSynchronize();
             HIP_LAUNCH(kernel_dense_gemm_backward_dw_db_fdot2, dim3(div_ceil(3 * D * D, 64)), dim3(64),
@@ -6561,7 +7046,7 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
             HIP_LAUNCH(kernel_vector_copy, dim3(div_ceil(T * D, 64)), dim3(64), G.data, tmpA.data, T * D);
             HIP_LAUNCH(kernel_vector_add, dim3(div_ceil(T * D, 64)), dim3(64), G.data, G.data, tmpB.data, T * D);
         }
-        kernel_type_emb_bwd<<<div_ceil(D, 64), 64>>>(G.data, d_tqt.data, head.get("type_emb.weight")->g.data, T, D);
+        HIP_LAUNCH(kernel_type_emb_bwd, dim3(div_ceil(D, 64)), dim3(64),G.data, d_tqt.data, head.get("type_emb.weight")->g.data, T, D);
         hipDeviceSynchronize();
         if (getenv("V14DBG")) fprintf(stderr, "[dbg] backward done\n");
         for (auto& p : head.params)
@@ -6639,6 +7124,7 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
         for (int bi = b0; bi < int(batches.size()); ++bi) {
             ++global_step;
             float loss = run_batch(train, batches[bi], true, nullptr);
+            hipDeviceSynchronize();  // v1.5.2 (Q10): one sync per step — shallow AQL queue
             loss_acc += loss;
             ++loss_n;
             maybe_rolling(epoch, bi + 1);
@@ -6784,6 +7270,7 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
         std::cout << "[queue] rl_agent_config.json + tokenizer exported\n";
     }
     std::cout << "[queue] DONE epochs=" << cli.epochs << " steps=" << global_step << "\n";
+    hipDeviceSynchronize();  // v1.5.2 (Q10): deterministic teardown before frees
     return 0;
 }
 
@@ -7653,6 +8140,7 @@ int main(int argc, char** argv) {
         return run_part9_predictor_pipeline(cli) ? 0 : 1;
     }
     if (!cli.rtok_path.empty()) {
+        g_train_alloc_vram = true;  // v1.5.2 Phase D: queue path = plain VRAM
         return run_laya_queue_mode(cli);
     }
 

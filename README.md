@@ -4,12 +4,16 @@ Single-file HIP trainer for gfx1030 (RX 6800) + AMD X3D host. Validates itself:
 running the binary with no mode flags executes the full PARTs 1–9 gate suite
 and exits 0 only if every gate passes.
 
-## Current version: **v1.4**
+## Current version: **v1.5.2** (Phase D+A)
 
 | file | what it is |
 |---|---|
-| `rocm_dp4a_and_fp16_dot2_gguf_lora_trainer_v1.4.cpp` | **current source** (v1.3 + laya-queue mode + PART 9 low-rank predictor head + this cycle's bug fixes) |
-| `rocm_dp4a_trainer_v1.4_gpu` | current binary (built from v1.4, see command below) |
+| `rocm_dp4a_and_fp16_dot2_gguf_lora_trainer_v1.5.cpp` | **current source** (v1.5.1 + Phase D memory hygiene + Phase A resident-first weight slab; dual-compiles hipcc/g++ again) |
+| `HANDOFF-v1.5.2-phase-d-a.md` | v1.5.2 change list, verification numbers, known issues |
+| `HANDOFF-v1.5-queue-mode-bugs.md` | v1.5 queue-mode bug history (fixed by 362c704) |
+| `HANDOFF-v1.5.1-architecture-consult.md` | the redesign Q&A this implements (phases D→A→B→C) |
+| `HANDOFF-v1.5.1-long-sequence.md` | v1.5.1 queue enforcement |
+| `rocm_dp4a_trainer_v1.4_gpu` | v1.4-era binary (superseded) |
 | `rocm_dp4a_and_fp16_dot2_gguf_lora_trainer_v0.8..v1.3.cpp` | frozen prior versions, keep for reference/bisect |
 | `PART9-SPEC-lowrank-predictor.md` | PART 9 design spec (+ errata matching the shipped implementation) |
 | `served_model_runtime.model_desc` | model description input used by all modes |
@@ -26,7 +30,11 @@ series when PART 9 was integrated (2025-10-15).
 
 ```bash
 hipcc -O3 -std=c++17 --offload-arch=gfx1030 -fopenmp -mavx2 -mf16c -mfma \
-    -o rocm_dp4a_trainer_v1.4_gpu rocm_dp4a_and_fp16_dot2_gguf_lora_trainer_v1.4.cpp -lpthread
+    -o rocm_dp4a_trainer_v1.5_gpu rocm_dp4a_and_fp16_dot2_gguf_lora_trainer_v1.5.cpp -lpthread
+
+# CPU/OpenMP dual-compile (restored in v1.5.2)
+g++ -O3 -std=c++17 -fopenmp -mavx2 -mf16c -mfma \
+    -o rocm_dp4a_trainer_v1.5_omp rocm_dp4a_and_fp16_dot2_gguf_lora_trainer_v1.5.cpp -lpthread
 ```
 
 `-mavx2 -mf16c -mfma` are required: they activate the X3D AVX2+F16C host path
@@ -37,19 +45,20 @@ the trainer silently falls back to scalar fdot2 dots.
 
 ```bash
 # full self-check gate suite (PARTs 1-9), exit 0 == all gates pass
-./rocm_dp4a_trainer_v1.4_gpu served_model_runtime.model_desc
+./rocm_dp4a_trainer_v1.5_gpu served_model_runtime.model_desc
 
 # PART 9 standalone: train low-rank predictor head from captured traces
-./rocm_dp4a_trainer_v1.4_gpu --predictor-train \
+./rocm_dp4a_trainer_v1.5_gpu --predictor-train \
     --warmstart warmstart-predictor-lowrank-f16.npz \
     --router-trace router-trace.bin --moe-trace moe-trace.bin \
     --rank9 64 --epochs9 6 --out9 best-predictor-lowrank-f16.npz
 
 # warm-start-only re-export (omit both trace flags)
-./rocm_dp4a_trainer_v1.4_gpu --predictor-train --warmstart <npz> --out9 <npz>
+./rocm_dp4a_trainer_v1.5_gpu --predictor-train --warmstart <npz> --out9 <npz>
 
-# laya queue training mode
-./rocm_dp4a_trainer_v1.4_gpu --weights <safetensors> --rtok <v2> \
+# laya queue training mode (weights auto-resident in a VRAM slab when they fit;
+# TRAINER_FORCE_STREAMING=1 exercises the streaming fallback)
+./rocm_dp4a_trainer_v1.5_gpu --weights <safetensors> --rtok <v2> \
     [--val-rtok <v2>] --out <dir> [--epochs N] [--lr F] [--batch-tokens T]
 ```
 
