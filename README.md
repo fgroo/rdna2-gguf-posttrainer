@@ -4,11 +4,13 @@ Single-file HIP trainer for gfx1030 (RX 6800) + AMD X3D host. Validates itself:
 running the binary with no mode flags executes the full PARTs 1–9 gate suite
 and exits 0 only if every gate passes.
 
-## Current version: **v1.5.2** (Phase D+A)
+## Current version: **v1.5.3** (Phase B)
 
 | file | what it is |
 |---|---|
-| `rocm_dp4a_and_fp16_dot2_gguf_lora_trainer_v1.5.cpp` | **current source** (v1.5.1 + Phase D memory hygiene + Phase A resident-first weight slab; dual-compiles hipcc/g++ again) |
+| `rocm_dp4a_and_fp16_dot2_gguf_lora_trainer_v1.5.cpp` | **current source** (v1.5.2 + Phase B: VRAM-budgeted BT auto-size, head-arena diet Stage 1, grad accumulation; dual-compiles hipcc/g++) |
+| `HANDOFF-v1.5.3-phase-b.md` | v1.5.3 change list, slice-lifetime diet table, size_t audit, verification numbers |
+| `PHASE-B-PLAN.md` | Phase B design plan (patch specs + lifetime proofs) |
 | `HANDOFF-v1.5.2-phase-d-a.md` | v1.5.2 change list, verification numbers, known issues |
 | `HANDOFF-v1.5-queue-mode-bugs.md` | v1.5 queue-mode bug history (fixed by 362c704) |
 | `HANDOFF-v1.5.1-architecture-consult.md` | the redesign Q&A this implements (phases D→A→B→C) |
@@ -61,6 +63,31 @@ the trainer silently falls back to scalar fdot2 dots.
 ./rocm_dp4a_trainer_v1.5_gpu --weights <safetensors> --rtok <v2> \
     [--val-rtok <v2>] --out <dir> [--epochs N] [--lr F] [--batch-tokens T]
 ```
+
+## What v1.5.3 changed vs v1.5.2 (Phase B)
+
+- **Parametric arena budget (Q3):** per-token costs `ENC_TOK`/`HEAD_TOK` computed
+  from model dims + slice tables (was hardcoded 239,616 B/tok); arena allocations
+  consume the same constants. ModernBERT-large: 76,568 + 94,452 = 171,020 B/tok.
+- **BT auto-size (Q3/Q4):** `BT = min(cap, max(floor, round256(raw)))`, auto
+  ceiling 16384, `--batch-tokens-cap` default 32768 (>32768 rejected: grid-y
+  launch limit). Resident-first decision (deferred v1.5.2 gap): stream only when
+  weights + a floor-sized arena cannot fit VRAM.
+- **Head-arena diet Stage 1 (Q3, zero recompute):** 36 → 23 full-D slices
+  (153.6 → 94.5 KB/tok). Strictly-ordered lifetime groups W0/W1/W2/gG as non-owning
+  views; `dqkv` views `f1[0:3]`; out_proj/linear2 residuals fused into
+  `kernel_dense_gemm_forward_fdot2_residual` (attnp/f2 gone); scorer logits share
+  `gsc`. Bit-identical training verified against v1.5.2 (checkpoint md5s).
+- **Grad accumulation (Q4):** `--grad-accum K` accumulates unnormalized loss/grads
+  across K micro-batches and scales once by 1/ΣN_valid at the AdamW step. K=1 is
+  the untouched legacy path. Required fixing two latent overwrite-style grad
+  kernels (`kernel_layernorm_bwd_wb`, `kernel_type_emb_bwd` → `+=`, queue-only)
+  and adding a fail-fast assert for zero-marker sequences (pre-existing host OOB).
+- **Verification:** host-stub synthetic bit-diff (6 checkpoints + export byte-identical
+  vs v1.5.2), 31/31 params exact-2× accumulation probe, suite PARTs 1–9 exit 0 ×2
+  (suite logs identical to v1.5.2 except PART 9 wall-clock latency lines),
+  MERGE-CHECKLIST 7/7, size_t audit green (BT_cap 32768 unlocked). Details:
+  HANDOFF-v1.5.3-phase-b.md.
 
 ## What v1.4 changed vs v1.3
 

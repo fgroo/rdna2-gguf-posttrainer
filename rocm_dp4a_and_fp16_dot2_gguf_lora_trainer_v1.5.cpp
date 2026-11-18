@@ -1,5 +1,28 @@
 /*
  * ============================================================================
+ * v1.5.3 PATCH (Phase B: VRAM-budgeted BT + head-arena diet Stage 1 + grad
+ * accumulation, 2026-11-18)
+ *  - Q3 parametric arena cost: C_tok = ENC_TOK + HEAD_TOK computed from the
+ *    model dims and the actual slice tables (was hardcoded 239,616 B/tok);
+ *    arena ctors consume the same constants (Arena::check trips on drift).
+ *  - Q3 BT auto-size: BT_raw = (free - guard - param_opt - B_vram_weights) /
+ *    (C_tok + 64), 256-token rounding, floor = --batch-tokens, auto ceiling
+ *    16384 (Q4), cap = --batch-tokens-cap (default 32768; >32768 rejected:
+ *    grid-y launch limit, finding F3). Q2b deferred-gap fix: decision is now
+ *    resident-FIRST (stream only when weights + floor arena cannot fit).
+ *  - Q3 head-arena diet STAGE 1 (zero recompute): 36 -> 23 full-D slices
+ *    (153.6 -> 94.5 KB/tok). One slice per strictly-ordered lifetime group
+ *    (W0/W1/W2/gG) with non-owning views keeping the original names; dqkv
+ *    views f1's first 3 units; out_proj/linear2 residuals fused into a new
+ *    kernel_dense_gemm_forward_fdot2_residual (attnp/f2 eliminated); scorer
+ *    logits share gsc. Bit-identical to v1.5.2 (verified host-stub diff).
+ *  - Q4 grad accumulation: --grad-accum K (default 1, bit-identical legacy
+ *    path); K > 1 accumulates unnormalized loss/grads across micro-batches
+ *    (dw kernels already +=) and scales once by 1/ΣN_valid at the AdamW step.
+ *  - VERIFY: host-stub synthetic bit-diff vs v1.5.2 (checkpoint files
+ *    byte-identical); suite PARTs 1-9 exit 0 ×2; details HANDOFF-v1.5.3-phase-b.md.
+ * ============================================================================
+ * ============================================================================
  * v1.5.2 PATCH (Phase D+A: memory hygiene + resident-first slab, 2026-11-18)
  *  - PHASE D (training-path hygiene): queue path allocates plain VRAM via
  *    hipMalloc + stream-ordered zeroing (g_train_alloc_vram); the PARTs 1-9
@@ -1484,6 +1507,38 @@ __global__ void kernel_dense_gemm_forward_fdot2(
             float acc = (bias != nullptr) ? bias[n] : 0.0f;
             acc += fdot2_vector_product(x + b * K, w + n * K, K);
             y[b * N + n] = acc;
+        }
+    }
+#endif
+}
+
+// v1.5.3 diet Stage 1 (Q3): forward GEMM with fused residual add —
+// y = c_prev + x@w^T + bias in one pass so the pre-add tensor (attnp/f2)
+// never materializes. Same tiling and add order as fwd-GEMM + vector_add,
+// so results stay bit-identical to the two-kernel form. Queue path only.
+__global__ void kernel_dense_gemm_forward_fdot2_residual(
+    const float* __restrict__ x,      // [B, K]
+    const float* __restrict__ w,      // [N, K]
+    const float* __restrict__ bias,   // [N] (nullable)
+    const float* __restrict__ c_prev, // [B, N] residual (may alias y)
+    float*       __restrict__ y,      // [B, N]
+    int B, int K, int N
+) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    int n = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.y * blockDim.y + threadIdx.y;
+    if (n < N && b < B) {
+        float acc = (bias != nullptr) ? bias[n] : 0.0f;
+        acc += fdot2_vector_product(x + b * K, w + n * K, K);
+        y[b * N + n] = c_prev[b * N + n] + acc;
+    }
+#else
+    #pragma omp parallel for collapse(2) schedule(static)
+    for (int b = 0; b < B; ++b) {
+        for (int n = 0; n < N; ++n) {
+            float acc = (bias != nullptr) ? bias[n] : 0.0f;
+            acc += fdot2_vector_product(x + b * K, w + n * K, K);
+            y[b * N + n] = c_prev[b * N + n] + acc;
         }
     }
 #endif
@@ -5103,6 +5158,8 @@ struct TrainerCLIOptions {
     int         keep_last     = 2;
     int         epochs        = 6;
     int         batch_tokens  = 4096;
+    int         batch_tokens_cap = 32768;  // v1.5.3 (Q3): --batch-tokens-cap; >32768 rejected (grid-y audit F3)
+    int         grad_accum    = 1;         // v1.5.3 (Q4): micro-batches per optimizer step
     float       lr            = 6e-4f;
 
     // PART 9: low-rank predictor-head training
@@ -5146,6 +5203,20 @@ struct TrainerCLIOptions {
                 epochs = std::stoi(argv[++i]);
             } else if (arg == "--batch-tokens" && i + 1 < argc) {
                 batch_tokens = std::stoi(argv[++i]);
+            } else if (arg == "--batch-tokens-cap" && i + 1 < argc) {
+                batch_tokens_cap = std::stoi(argv[++i]);
+                if (batch_tokens_cap > 32768) {
+                    std::cerr << "[queue] --batch-tokens-cap " << batch_tokens_cap
+                              << " rejected: grid-y launch limit caps BT at 32768 "
+                              << "(HANDOFF-v1.5.3-phase-b.md finding F3)\n";
+                    exit(2);
+                }
+            } else if (arg == "--grad-accum" && i + 1 < argc) {
+                grad_accum = std::stoi(argv[++i]);
+                if (grad_accum < 1) {
+                    std::cerr << "[queue] --grad-accum must be >= 1 (got " << grad_accum << ")\n";
+                    exit(2);
+                }
             } else if (arg == "--lr" && i + 1 < argc) {
                 lr = std::stof(argv[++i]);
             } else if (!arg.empty() && arg[0] != '-') {
@@ -5386,8 +5457,8 @@ __global__ void kernel_layernorm_bwd_wb(const float* __restrict__ dy, const floa
         a1 += dyv;
         a2 += dyv * (x[t * D + d] - mean[t]) * rstd[t];
     }
-    dw[d] = a2;
-    db[d] = a1;
+    dw[d] += a2;
+    db[d] += a1;
 #else
     #pragma omp parallel for schedule(static)
     for (int d = 0; d < D; ++d) {
@@ -5397,8 +5468,8 @@ __global__ void kernel_layernorm_bwd_wb(const float* __restrict__ dy, const floa
             a1 += dyv;
             a2 += dyv * (x[t * D + d] - mean[t]) * rstd[t];
         }
-        dw[d] = a2;
-        db[d] = a1;
+        dw[d] += a2;
+        db[d] += a1;
     }
 #endif
 }
@@ -5453,7 +5524,7 @@ __global__ void kernel_type_emb_bwd(const float* __restrict__ dh, const int* __r
     for (int qt = 0; qt < 3; ++qt) {
         float a = 0.f;
         for (int t = 0; t < T; ++t) if (tok_qt[t] == qt) a += dh[t * D + d];
-        dtemb[qt * D + d] = a;
+        dtemb[qt * D + d] += a;
     }
 #else
     #pragma omp parallel for schedule(static)
@@ -5461,7 +5532,7 @@ __global__ void kernel_type_emb_bwd(const float* __restrict__ dh, const int* __r
         for (int qt = 0; qt < 3; ++qt) {
             float a = 0.f;
             for (int t = 0; t < T; ++t) if (tok_qt[t] == qt) a += dh[t * D + d];
-            dtemb[qt * D + d] = a;
+            dtemb[qt * D + d] += a;
         }
     }
 #endif
@@ -6089,11 +6160,14 @@ inline LayaStepMetrics compute_laya_variable_k_option_ce_and_backward(
     float*       out_opt_probs,
     float*       out_grad_scores,
     int B,
-    const float* per_question_temp = nullptr
+    const float* per_question_temp = nullptr,
+    float grad_denom = 0.0f  // v1.5.3 (Q4): >0 overrides the default 1/B mean;
+                             // grad-accum passes 1 to get UNNORMALIZED sums
 ) {
     LayaStepMetrics metrics{};
     metrics.total_questions = B;
     if (B <= 0) return metrics;
+    const float denom = (grad_denom > 0.0f) ? grad_denom : static_cast<float>(B);
 
     for (int b = 0; b < B; ++b) {
         int m_start = opt_cu_seqlens[b];
@@ -6127,11 +6201,11 @@ inline LayaStepMetrics compute_laya_variable_k_option_ce_and_backward(
             if (p > 1e-12f) entropy -= p * std::log(p);
             if (out_grad_scores != nullptr) {
                 float ind = (k == y_b) ? 1.0f : 0.0f;
-                out_grad_scores[m_start + k] = (p - ind) * inv_T / static_cast<float>(B);
+                out_grad_scores[m_start + k] = (p - ind) * inv_T / denom;
             }
         }
 
-        metrics.loss += -std::log(out_opt_probs[m_start + y_b] + 1e-12f) / static_cast<float>(B);
+        metrics.loss += -std::log(out_opt_probs[m_start + y_b] + 1e-12f) / denom;
         metrics.mean_answer_conf += max_p / static_cast<float>(B);
         float max_ent = std::log(static_cast<float>(std::max(2, K_b)));
         metrics.mean_entropy_conf += (1.0f - (entropy / (max_ent + 1e-12f))) / static_cast<float>(B);
@@ -6455,26 +6529,43 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
     size_t B_weights = size_t(num_layers) * layer_bytes;
     size_t B_guard = std::max(size_t(1536) << 20, total_b / 10);
     size_t B_param_opt = size_t(256) << 20;  // LoRA + head + AdamW m/v reserve
-    const size_t C_tok = 239616, C_meta = 64;
-    const size_t BT_cap = 16384;  // 32k+ requires the full size_t kernel-index audit
-    size_t BT_raw_res = (free_b > B_guard + B_param_opt + B_weights)
-                      ? (free_b - B_guard - B_param_opt - B_weights) / (C_tok + C_meta) : 0;
-    size_t BT_raw_str = (free_b > B_guard + B_param_opt + 2 * layer_bytes)
-                      ? (free_b - B_guard - B_param_opt - 2 * layer_bytes) / (C_tok + C_meta) : 0;
-    size_t BT_raw = std::max(BT_raw_res, BT_raw_str);
-    bool is_resident = BT_raw_res >= BT_raw_str;
+    // v1.5.3 (Q3): parametric per-token arena costs in bytes/token. ENC_TOK
+    // mirrors the enc_arena slice table (7*D + 3*D_kv + 3*M_ffn fp32 slices,
+    // emn/ers fp32 + cu/ids int, and (9/8)(D+M_ffn) for the Q8_1 copies);
+    // HEAD_TOK mirrors the post-diet head_arena table (PHASE-B-PLAN.md §1:
+    // 23 full-D fp32 slices + 11 fp32/2 int BT-sized + 3*H_q MHA stats). The
+    // arena ctors below consume these constants, and Arena::check() trips on
+    // drift, so budget math and layout cannot diverge.
+    const size_t ENC_TOK = 4 * (7 * size_t(D) + 3 * size_t(D_kv) + 3 * size_t(M_ffn))
+                         + 8 + 8 + (9 * (size_t(D) + size_t(M_ffn))) / 8;
+    const size_t HEAD_TOK = 4 * (23 * size_t(D) + 13) + 4 * 3 * size_t(H_q);
+    const size_t C_tok = ENC_TOK + HEAD_TOK, C_meta = 64;
+    const size_t BT_cap = size_t(cli.batch_tokens_cap > 0 ? cli.batch_tokens_cap : 32768);
+    // v1.5.3 (Q2b — deferred v1.5.2 gap): resident-first decision. Stream only
+    // when the full frozen set plus a floor-sized arena cannot coexist in VRAM
+    // alongside params/AdamW and the desktop guard (previously: whichever mode
+    // allowed the bigger BT won, pushing borderline configs onto PCIe).
+    const size_t BT_floor = size_t(cli.batch_tokens > 0 ? cli.batch_tokens : 4096);
+    bool is_resident = B_weights + C_tok * BT_floor <= free_b - B_guard - B_param_opt;
     // v1.5.2: test knob — exercise the Q2(b) streaming fallback without a
     // VRAM-emptying second process.
     if (getenv("TRAINER_FORCE_STREAMING") != nullptr) is_resident = false;
-    const size_t BT_floor = size_t(cli.batch_tokens > 0 ? cli.batch_tokens : 4096);
-    size_t chosen_bt = std::min(BT_cap, std::max(BT_floor, (BT_raw / 256) * 256));
-    if (chosen_bt < BT_floor) chosen_bt = BT_floor;
-    is_resident = is_resident && (B_weights + C_tok * chosen_bt <= free_b - B_guard);
+    // v1.5.3 (Q3): exact BT auto-size. B_vram_weights = full frozen set
+    // (resident) or the double staging slab (streaming). Q4: auto-sizing
+    // saturates at 16384; BT_cap is reachable only via explicit --batch-tokens.
+    size_t B_vram_weights = is_resident ? B_weights : 2 * layer_bytes;
+    size_t BT_raw = (free_b > B_guard + B_param_opt + B_vram_weights)
+                  ? (free_b - B_guard - B_param_opt - B_vram_weights) / (C_tok + C_meta) : 0;
+    const size_t BT_soft = 16384;  // Q4 default physical ceiling in resident mode
+    size_t chosen_bt = std::min(BT_cap, std::max(BT_floor,
+                       std::min(BT_soft, (BT_raw / 256) * 256)));
     const int BT = int(chosen_bt);
     std::cout << "[queue] residency: " << (is_resident ? "RESIDENT (weights in VRAM)" : "STREAMING (weights in host RAM)")
               << " | weights " << (B_weights >> 20) << " MiB | guard " << (B_guard >> 20)
               << " MiB | free " << (free_b >> 20) << " MiB | BT=" << BT
               << " (floor " << BT_floor << ", cap " << BT_cap << ")\n";
+    std::cout << "[queue] arena cost/tok: enc " << ENC_TOK << " B + head " << HEAD_TOK
+              << " B = " << C_tok << " B (head pre-diet was 153600 B)\n";
     std::vector<LayerScheduleType> layer_sched = model_desc.get_parsed_schedule();
     std::cout << "[queue] " << model_desc.model_name << " L=" << num_layers << " D=" << D
               << " lr=" << cli.lr << " epochs=" << cli.epochs << " batch_tokens=" << BT << "\n";
@@ -6633,7 +6724,7 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
                       << " MiB/layer)\n";
         }
     }
-    Arena enc_arena(size_t(BT) * 86016u + (1u << 20));
+    Arena enc_arena(size_t(BT) * ENC_TOK + (1u << 20));
     GpuBuf<float> xa(enc_arena.slice<float>(BT * D), BT * D), xb(enc_arena.slice<float>(BT * D), BT * D), xn(enc_arena.slice<float>(BT * D), BT * D);
     GpuBuf<float> ql(enc_arena.slice<float>(BT * D), BT * D), kl(enc_arena.slice<float>(BT * D_kv), BT * D_kv), vl(enc_arena.slice<float>(BT * D_kv), BT * D_kv);
     GpuBuf<float> qr(enc_arena.slice<float>(BT * D), BT * D), kr(enc_arena.slice<float>(BT * D_kv), BT * D_kv), ao(enc_arena.slice<float>(BT * D), BT * D);
@@ -6722,17 +6813,33 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
     torch_init_head(head, 42);
 
     // activation scratch
-    Arena head_arena(size_t(BT) * 153600u + (1u << 20));
-    GpuBuf<float> r0(head_arena.slice<float>(BT * D), BT * D), h1(head_arena.slice<float>(BT * D), BT * D), h2(head_arena.slice<float>(BT * D), BT * D);
+    Arena head_arena(size_t(BT) * HEAD_TOK + (1u << 20));
+    GpuBuf<float> r0(head_arena.slice<float>(BT * D), BT * D), h1(head_arena.slice<float>(BT * D), BT * D);  // h2 lives in W0 (diet Stage 1)
     GpuBuf<float> xn1(head_arena.slice<float>(BT * D), BT * D), xn2(head_arena.slice<float>(BT * D), BT * D);
-    GpuBuf<float> qkv(head_arena.slice<float>(BT * 3 * D), BT * 3 * D), attn(head_arena.slice<float>(BT * D), BT * D), attnp(head_arena.slice<float>(BT * D), BT * D);
-    GpuBuf<float> f1(head_arena.slice<float>(BT * 4 * D), BT * 4 * D), g1(head_arena.slice<float>(BT * 4 * D), BT * 4 * D), f2(head_arena.slice<float>(BT * D), BT * D);
+    GpuBuf<float> qkv(head_arena.slice<float>(BT * 3 * D), BT * 3 * D), attn(head_arena.slice<float>(BT * D), BT * D);  // attnp dropped: fused residual
+    GpuBuf<float> f1(head_arena.slice<float>(BT * 4 * D), BT * 4 * D), g1(head_arena.slice<float>(BT * 4 * D), BT * 4 * D);  // f2 dropped: fused residual
     GpuBuf<float> m1a(head_arena.slice<float>(BT), BT), r1a(head_arena.slice<float>(BT), BT), m2a(head_arena.slice<float>(BT), BT), r2a(head_arena.slice<float>(BT), BT);
     GpuBuf<float> m1b(head_arena.slice<float>(BT), BT), r1b(head_arena.slice<float>(BT), BT), m2b(head_arena.slice<float>(BT), BT), r2b(head_arena.slice<float>(BT), BT);
-    GpuBuf<float> G(head_arena.slice<float>(BT * D), BT * D), tmpA(head_arena.slice<float>(BT * D), BT * D), tmpB(head_arena.slice<float>(BT * D), BT * D);
-    GpuBuf<float> dqkv(head_arena.slice<float>(BT * 3 * D), BT * 3 * D), dxn1(head_arena.slice<float>(BT * D), BT * D), dxn2(head_arena.slice<float>(BT * D), BT * D), dattn(head_arena.slice<float>(BT * D), BT * D);
-    GpuBuf<float> mhid(head_arena.slice<float>(BT * D), BT * D), sn(head_arena.slice<float>(BT * D), BT * D), s1v(head_arena.slice<float>(BT * D), BT * D), s2v(head_arena.slice<float>(BT * D), BT * D), s3v(head_arena.slice<float>(BT), BT);
-    GpuBuf<float> gsc(head_arena.slice<float>(BT), BT), mm(head_arena.slice<float>(BT), BT), rr(head_arena.slice<float>(BT), BT), dsc(head_arena.slice<float>(BT * D), BT * D);
+    // v1.5.3 diet Stage 1 (PHASE-B-PLAN.md §1): one arena slice per strictly
+    // ordered lifetime group; every downstream name is a non-owning view, so
+    // the fwd/bwd lambdas keep their original buffer names. h2 is W0's forward
+    // tenant, mhid gG's, s1v W1's, s2v/dsc W2's; dqkv views f1's first 3 units
+    // (f1 is dead from each layer's gelu_bwd until the next layer's fwd
+    // recompute). sn keeps its own slice ({mhid, sn, dsc} coexist in the
+    // scorer window — the window minimum). All orderings are guaranteed by
+    // single-stream program order.
+    GpuBuf<float> W0(head_arena.slice<float>(BT * D), BT * D);  // fwd h2 | bwd dxn2 -> dattn -> dxn1
+    GpuBuf<float> W1(head_arena.slice<float>(BT * D), BT * D);  // scorer s1v | bwd tmpA
+    GpuBuf<float> W2(head_arena.slice<float>(BT * D), BT * D);  // scorer s2v -> dsc | bwd tmpB
+    GpuBuf<float> gG(head_arena.slice<float>(BT * D), BT * D);  // scorer mhid | bwd grad-carrier G
+    GpuBuf<float> sn(head_arena.slice<float>(BT * D), BT * D);
+    GpuBuf<float> h2(W0.data, BT * D), mhid(gG.data, BT * D);
+    GpuBuf<float> s1v(W1.data, BT * D), s2v(W2.data, BT * D), dsc(W2.data, BT * D);
+    GpuBuf<float> G(gG.data, BT * D), tmpA(W1.data, BT * D), tmpB(W2.data, BT * D);
+    GpuBuf<float> dxn2(W0.data, BT * D), dattn(W0.data, BT * D), dxn1(W0.data, BT * D);
+    GpuBuf<float> dqkv(f1.data, BT * 3 * D);  // non-owning view into f1[0:3]
+    GpuBuf<float> gsc(head_arena.slice<float>(BT), BT), mm(head_arena.slice<float>(BT), BT), rr(head_arena.slice<float>(BT), BT);
+    GpuBuf<float> s3v(gsc.data, BT);  // logits read back (sync D2H) before gsc grad upload
     GpuBuf<float> Drow(head_arena.slice<float>(BT * H_q), BT * H_q), Mrow(head_arena.slice<float>(BT * H_q), BT * H_q), Srow(head_arena.slice<float>(BT * H_q), BT * H_q);
     GpuBuf<float> n2in_a(head_arena.slice<float>(BT * D), BT * D), n2in_b(head_arena.slice<float>(BT * D), BT * D); // norm2 inputs (saved before residual clobber)
     GpuBuf<int> d_mpos(head_arena.slice<int>(BT), BT), d_tqt(head_arena.slice<int>(BT), BT);
@@ -6826,8 +6933,15 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
     };
 
     int global_step = 0;
+    // v1.5.3 (Q4): apply_update=false runs fwd+bwd only — grads accumulate
+    // unnormalized into p.g (dw kernels are +=) and the caller owns the
+    // zero-before-group / single-scaled-AdamW-after-group cadence for
+    // --grad-accum K > 1. grad_denom > 0 makes the option CE produce
+    // unnormalized per-question grads (default 0 keeps the 1/B mean).
     auto run_batch = [&](const TokenIdBridgeBatchV2& ds, const BatchSpan& sp, bool with_grad,
-                         std::vector<float>* scores_out) {
+                         std::vector<float>* scores_out,
+                         bool apply_update = true, float grad_denom = 0.0f,
+                         long long* nq_out = nullptr) {
         int T = sp.t1 - sp.t0, B = sp.s1 - sp.s0;
         std::vector<int> cu, tqt, gp_, gv, qt, ocu;
         build_meta(ds, sp, cu, tqt, gp_, gv, qt, ocu);
@@ -6843,6 +6957,13 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
         for (int b2 = 0; b2 < B; ++b2) {
             int Ls = cu[b2 + 1] - cu[b2];
             TRAINER_RT_ASSERT(Ls > 0 && Ls <= 3840, "seq %d len=%d exceeds the 3840-token cap", b2, Ls);
+            // v1.5.3 (Q12): a zero-marker sequence would become a 0-option CE
+            // "question" below and read/write opt_scores/probs out of bounds
+            // (pre-existing host OOB, first surfaced by the grad-accum tests).
+            // The option-CE contract requires >= 1 marker per sequence — fail
+            // fast here instead of corrupting host memory.
+            TRAINER_RT_ASSERT(ds.n_markers[sp.s0 + b2] >= 1,
+                              "seq %d has zero option markers (CE contract)", sp.s0 + b2);
         }
         for (int t2 = 0; t2 < T; ++t2)
             TRAINER_RT_ASSERT((unsigned)ids[t2] < (unsigned)model_desc.vocab_size,
@@ -6890,19 +7011,23 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
                                                           Srow.data + int64_t(cu[b]) * H_q,
                                                           L, H_q, Dh);
             }
-            HIP_LAUNCH(kernel_dense_gemm_forward_fdot2, dim3(div_ceil(D, 32), T), dim3(32, 1),
+            // v1.5.3 diet Stage 1: out_proj residual fused into the GEMM
+            // epilogue (attnp slice eliminated, numerics unchanged)
+            HIP_LAUNCH(kernel_dense_gemm_forward_fdot2_residual, dim3(div_ceil(D, 32), T), dim3(32, 1),
                        attn.data, head.get(p + "self_attn.out_proj.weight")->w.data,
-                       head.get(p + "self_attn.out_proj.bias")->w.data, attnp.data, T, D, D);
-            HIP_LAUNCH(kernel_vector_add, dim3(div_ceil(T * D, 64)), dim3(64), out_r, res, attnp.data, T * D);
+                       head.get(p + "self_attn.out_proj.bias")->w.data, res, out_r, T, D, D);
             HIP_LAUNCH(kernel_vector_copy, dim3(div_ceil(T * D, 64)), dim3(64),(l == 0) ? n2in_a.data : n2in_b.data, out_r, T * D);
             HIP_LAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),out_r, head.get(p + "norm2.weight")->w.data, head.get(p + "norm2.bias")->w.data,
                                             xn2.data, ln2m, ln2r, T, D, 1e-5f);
             HIP_LAUNCH(kernel_dense_gemm_forward_fdot2, dim3(div_ceil(4 * D, 32), T), dim3(32, 1),
                        xn2.data, head.get(p + "linear1.weight")->w.data, head.get(p + "linear1.bias")->w.data, f1.data, T, D, 4 * D);
             HIP_LAUNCH(kernel_gelu_fwd, dim3(div_ceil(T * 4 * D, 64)), dim3(64), f1.data, g1.data, T * 4 * D);
-            HIP_LAUNCH(kernel_dense_gemm_forward_fdot2, dim3(div_ceil(D, 32), T), dim3(32, 1),
-                       g1.data, head.get(p + "linear2.weight")->w.data, head.get(p + "linear2.bias")->w.data, f2.data, T, 4 * D, D);
-            HIP_LAUNCH(kernel_vector_add, dim3(div_ceil(T * D, 64)), dim3(64), out_r, out_r, f2.data, T * D);
+            // v1.5.3 diet Stage 1: linear2 residual fused into the GEMM
+            // epilogue (f2 slice eliminated, numerics unchanged; c_prev
+            // aliases y — per-element read-before-write, no hazard)
+            HIP_LAUNCH(kernel_dense_gemm_forward_fdot2_residual, dim3(div_ceil(D, 32), T), dim3(32, 1),
+                       g1.data, head.get(p + "linear2.weight")->w.data,
+                       head.get(p + "linear2.bias")->w.data, out_r, out_r, T, 4 * D, D);
             res = out_r;
         }
         HIP_LAUNCH(kernel_gather_rows, dim3(div_ceil(M * D, 64)), dim3(64),res, d_mpos.data, mhid.data, M, D);
@@ -6922,14 +7047,16 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
         hipMemcpy(h_sc.data(), s3v.data, M * 4, hipMemcpyDeviceToHost);
         LayaStepMetrics met = compute_laya_variable_k_option_ce_and_backward(
             h_sc.data(), ocu.data(), gv.data(), h_pr.data(),
-            with_grad ? h_gr.data() : nullptr, Bq, nullptr);
+            with_grad ? h_gr.data() : nullptr, Bq, nullptr, grad_denom);
+        if (nq_out != nullptr) *nq_out += Bq;
         if (with_grad) hipMemcpy(gsc.data, h_gr.data(), M * 4, hipMemcpyHostToDevice);
         hipDeviceSynchronize();
         if (scores_out) scores_out->swap(h_sc);
         if (!with_grad) return met.loss;
 
         // ---- backward: head only ------------------------------------------------
-        for (auto& p : head.params) zero_device_buffer_in_stream(p.g);
+        if (apply_update)
+            for (auto& p : head.params) zero_device_buffer_in_stream(p.g);
         // scorer
         HIP_LAUNCH(kernel_dense_gemm_backward_dw_db_fdot2, dim3(div_ceil(D, 64)), dim3(64),
                    s2v.data, gsc.data, head.get("scorer.3.weight")->g.data, head.get("scorer.3.bias")->g.data, M, D, 1);
@@ -7049,10 +7176,12 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
         HIP_LAUNCH(kernel_type_emb_bwd, dim3(div_ceil(D, 64)), dim3(64),G.data, d_tqt.data, head.get("type_emb.weight")->g.data, T, D);
         hipDeviceSynchronize();
         if (getenv("V14DBG")) fprintf(stderr, "[dbg] backward done\n");
-        for (auto& p : head.params)
-            launch_adamw_step_fp32(p.w.data, p.g.data, p.m.data, p.v.data,
-                                   p.rows * p.cols, cli.lr, 0.9f, 0.999f, 1e-8f, 0.01f, global_step, 1.0f);
-        hipDeviceSynchronize();
+        if (apply_update) {
+            for (auto& p : head.params)
+                launch_adamw_step_fp32(p.w.data, p.g.data, p.m.data, p.v.data,
+                                       p.rows * p.cols, cli.lr, 0.9f, 0.999f, 1e-8f, 0.01f, global_step, 1.0f);
+            hipDeviceSynchronize();
+        }
         return met.loss;
     };
 
@@ -7121,15 +7250,41 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
         int b0 = (epoch == start_epoch) ? start_batch : 0;
         float loss_acc = 0.f;
         int loss_n = 0;
-        for (int bi = b0; bi < int(batches.size()); ++bi) {
+        const int K = cli.grad_accum;
+        for (int bi = b0; bi < int(batches.size()); ) {
+            const int g_end = std::min(int(batches.size()), bi + K);
             ++global_step;
-            float loss = run_batch(train, batches[bi], true, nullptr);
-            hipDeviceSynchronize();  // v1.5.2 (Q10): one sync per step — shallow AQL queue
+            float loss;
+            if (K == 1) {
+                // legacy single-batch path kept verbatim (bit-identity with v1.5.2)
+                loss = run_batch(train, batches[bi], true, nullptr);
+                hipDeviceSynchronize();  // v1.5.2 (Q10): one sync per step — shallow AQL queue
+            } else {
+                // v1.5.3 (Q4): K micro-batches per AdamW step. Unnormalized loss
+                // sums; gradients scale once by 1/ΣN_valid (questions) at the
+                // step — never a mean of per-microbatch means, which would bias
+                // toward micro-batches with fewer valid option markers.
+                long long nq_sum = 0;
+                float loss_sum = 0.f;
+                for (auto& p : head.params) zero_device_buffer_in_stream(p.g);
+                for (int k = bi; k < g_end; ++k)
+                    loss_sum += run_batch(train, batches[k], true, nullptr,
+                                          /*apply_update=*/false, /*grad_denom=*/1.0f, &nq_sum);
+                TRAINER_RT_ASSERT(nq_sum > 0, "grad-accum group at batch %d has zero questions", bi);
+                const float denom = static_cast<float>(nq_sum);
+                for (auto& p : head.params)
+                    launch_adamw_step_fp32(p.w.data, p.g.data, p.m.data, p.v.data,
+                                           p.rows * p.cols, cli.lr, 0.9f, 0.999f, 1e-8f, 0.01f,
+                                           global_step, 1.0f / denom);
+                hipDeviceSynchronize();
+                loss = loss_sum / denom;
+            }
             loss_acc += loss;
             ++loss_n;
-            maybe_rolling(epoch, bi + 1);
+            maybe_rolling(epoch, g_end);
+            bi = g_end;
             if (loss_n == 25) {
-                std::cout << "[queue] e" << epoch << " b" << bi << "/" << batches.size()
+                std::cout << "[queue] e" << epoch << " b" << g_end - 1 << "/" << batches.size()
                           << " step " << global_step << " loss " << loss_acc / loss_n << std::endl;
                 loss_acc = 0.f;
                 loss_n = 0;
