@@ -71,7 +71,8 @@ ways under test.
 
 ### 1. Host-stub bit-diff (diet + refactor correctness), PASS
 
-Synthetic workload (`build_base/gen_tiny_workload.py`, committed: D=128, H_q=4,
+Synthetic workload (`build_base/gen_tiny_workload.py`, generator committed under
+`verification/gen_tiny_workload.py`: D=128, H_q=4,
 Dh=32, M_ffn=320, L=2 GLOBAL/LOCAL, vocab=97, 2600 train seqs ≈ 41.5k tokens →
 3 spans/epoch at auto BT=16384, 60-seq val): g++ -O2 host build, `--epochs 2
 --ckpt-every 1`, v1.5.2 baseline vs v1.5.3:
