@@ -1,13 +1,13 @@
-# PART 9 SPEC — Low-Rank Predictor-Head Training (U/V/M/b per layer)
+# Low-rank routing-predictor head (self-test part 9)
 
-Trainer: `rocm_dp4a_and_fp16_dot2_gguf_lora_trainer_v1.4.cpp` (implemented &
-gated; see ERRATA below for corrections made during implementation).
-New scope: **PART 9** gate block + CLI flags + two binary trace loaders +
-an uncompressed-npz writer. Everything else in the trainer is untouched.
+Implemented in `src/trainer.cpp` and gated by part 9 of the self-test. The
+text below is the original design; the errata at the end list the
+corrections made during implementation. Where the two disagree, the code is
+right.
 
 ## What this PART trains and why
 
-The llama.cpp fork's MoE prefetch predictor (per-layer linear head
+A llama.cpp fork's MoE prefetch predictor (per-layer linear head
 [512, 4096] FP16 = 2.6 MB DDR4 streamed per call) measures p50 = 1.63 ms —
 3x the 0.5 ms/layer budget. The fix is a per-layer low-rank backbone
 **U[64, 2560] → V[512, 64]** (~196K MACs, ~414 KiB, L2/L3-resident) plus an
@@ -188,10 +188,10 @@ if (part9_mode) {
 
 ---
 
-## ERRATA (2025-10-15) — corrections applied in the shipped v1.4 implementation
+## ERRATA — corrections applied in the shipped v1.4 implementation
 
 The pseudocode above predates implementation; five bugs were caught in audit
-and fixed in `rocm_dp4a_and_fp16_dot2_gguf_lora_trainer_v1.4.cpp` (Section 9.5).
+and fixed before release.
 Where the text and the code disagree, **the code is correct**.
 
 1. **§6 pw50 BCE gradient (critical).** The spec line

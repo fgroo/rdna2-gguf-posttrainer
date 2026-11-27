@@ -1,56 +1,59 @@
-# FUTURE GOAL — Native NVFP4 / MXFP8 training on RDNA2 (gfx1030)
+# Roadmap
 
-**Status:** PROPOSED — not started. Saved 2026-11-18 from an external-AI
-design consult (verbatim source in §7). The three bit-identity formulas are
-**UNVERIFIED on our hardware until the Stage-0 benchmark passes** — treat
-everything below as a spec to prove, not a fact.
+Planned work, in rough order. Nothing on this page is implemented unless it
+explicitly says so.
 
-**Target:** this repo, `rocm_dp4a_and_fp16_dot2_gguf_lora_trainer_v1.5.cpp`
-(v1.5.4+ lineage). Same constraints as every phase: single file, dual
-compile, suite PARTs 1–9 green, MERGE-CHECKLIST standing regressions intact.
+## Near term
 
----
+1. **A real-data command line for RL and distillation.** GRPO and MOPD have
+   verified gradients and run end to end in the self-test, but they consume
+   tensors that the test prepares. They need a data format for rollouts
+   (advantages, old and reference log-probabilities), batching of prompt
+   groups, and a production loop like queue mode's.
+2. **One gradient normalization for both paths.** Always defer the division
+   by the question count to the optimizer step, for single batches too, so
+   the FP16 input-gradient kernels see full-scale values
+   (README, known issues). This changes numerics relative to v1.5.4 and
+   therefore goes through the full GPU checklist.
+3. **Activation checkpointing.** The arenas hold full activations — about
+   171 kB per token at ModernBERT-large dimensions. Saving FP16 layer
+   inputs and recomputing inside the backward pass is what would let
+   multi-gigabyte models keep a useful batch size
+   ([memory-engine.md](memory-engine.md)).
+4. **Usability.** Unknown command-line options should be rejected with a
+   usage message instead of ignored. Neutral names in program output. Zero
+   compiler warnings and one formatting style.
+5. **Dual-stream prefetch by default**, once the ROCm runtime defect is
+   fixed ([stability-rocm.md](stability-rocm.md)).
+6. **A real model of several billion parameters as a gate**, to exercise
+   the memory engine beyond a few hundred megabytes of weights.
 
-## 0. Goal statement
+## Native NVFP4 and MXFP8 weights
 
-Enable the trainer to **load and fine-tune models whose frozen weights are
-natively NVFP4 (E2M1 + E4M3 block scales) or MXFP8 (E4M3 + ue8m0 scales)**
-without requantization to our legacy Q8_0/Q4_0 formats and without
-dequantizing to FP16 on disk — using three zero-LUT bit-identity formulas
-that repackage FP4/FP8 bits directly into RDNA2's native `v_dot4_i32_i8`
-(dp4a) and `v_dot2_f32_f16` (fdot2) pipelines.
+**Status: design only.** The three bit identities below are exact on paper
+and have *not* been run on hardware. Nothing in this section is in the
+program.
 
-Delivery order: **QLoRA first** (frozen NVFP4/MXFP8 base + FP16/FP32 LoRA),
-**QAT-LoRA snap second** (STE fake-quant in the last ~20% of steps so the
-merged weights fold loss-free back onto the E2M1 grid). Full-parameter FP4/FP8
-training stays out of scope (needs FP32 master weights + AdamW; see §5).
+### Why
 
-Reference workload from the consult: Inkling-2-Mini-style MoE
-(128 experts/layer, 8 active, gate_up 2304×2304, K = 9·256 = 18·128 exact),
-looped transformer (layers 6–17 run 3× — shared or per-pass LoRA optional).
+New model releases increasingly ship weights that were quantization-aware
+trained in NVFP4 (4-bit E2M1 values with FP8 E4M3 block scales) or MXFP8
+(FP8 E4M3 values with power-of-two block scales). Requantizing them to
+Q8_0 or Q4_K throws that training away.
 
-## 1. Why (context)
+RDNA2 has no FP8 or FP4 arithmetic. It does not need any for this: at
+decode the GPU is memory-bound. At about 512 GB/s, 40–70 ALU cycles are
+idle per loaded byte, so one or two single-cycle bit operations per weight
+disappear behind memory latency. In tiled training GEMMs the weight tile is
+unpacked once and reused across 32–64 tokens.
 
-- Decode on RX 6000 is brutally memory-bandwidth-limited (~512 GB/s vs
-  ~40 TFLOPS FP16 / ~80 TOPS dp4a). Per loaded byte there are 40–70 idle
-  VALU cycles, so 1.5–2 one-cycle bit-ops per weight vanish in the VRAM
-  shadow → ~95–100% of native throughput at decode; 85–95% in tiled GEMM
-  (weight tile unpacked once per 32–64-token tile → unpack cost < 5%).
-- New model generations ship natively as NVFP4 + MXFP8 (QAT-quantized). A
-  trainer that can consume them directly skips the requant-to-Q8_0 loss step
-  entirely (consult claims KLD 0.003 vs 0.010 for requantized IQ4_NL).
-- On RDNA2, PyTorch/bitsandbytes/transformer-engine FP4 paths are
-  CUDA-sm90/sm120-wired and fall back to slow eager FP32 — our C++ trainer
-  has no such fallback trap.
+### F1 — FP8 E4M3 → FP16 scaled by 2⁻⁸, bit-exact
 
-## 2. The three formulas (design — VERIFY at Stage 0)
-
-### F1 — FP8 E4M3 → bit-exact FP16 × 2⁻⁸ in ~4 clocks (fdot2 path)
-
-Leave the sign bit, shift exponent+mantissa up into the FP16 layout. Bias
-delta 15−7 = 8 becomes a constant ×2⁻⁸ that folds for free into the MXFP8
-ue8m0 block scale: `2^(ue8m0-127)` decodes as `(ue8m0 + 8) << 23` bits of an
-FP32 (i.e. `*256` pre-folded).
+E4M3 is `sign | 4 exponent bits (bias 7) | 3 mantissa bits`; FP16 is
+`sign | 5 exponent bits (bias 15) | 10 mantissa bits`. Keep the sign bit,
+shift the other seven bits into place, and every E4M3 value — including
+subnormals and zero — becomes the FP16 value times 2⁻⁸. The factor of 256
+is folded into the block-scale decode at no cost.
 
 ```cpp
 // 2 FP8 bytes -> __half2 * 2^-8:  v_perm_b32 (1 clk) + and/shr/and-or (3 clk)
@@ -66,25 +69,12 @@ __device__ __forceinline__ float decode_mxfp8_scale_x256(uint8_t ue8m0) {
 }
 ```
 
-Lead's derivation check (2026-11-18): identity is **mathematically exact**
-for all 254 finite E4M3 values incl. subnormals (E_fp8 field stays the FP16
-exponent field; e=0 maps E4M3 subnormal 2⁻⁶·(m/8) → FP16 subnormal
-2⁻¹⁴·(m/8) = 2⁻⁸×). ±0 stays ±0. 0x7F/0xFF are NaN (skip).
+### F2 — NVFP4 (E2M1) → FP16 scaled by 2⁻¹⁴, bit-exact
 
-### F2 — NVFP4 (E2M1) → bit-exact FP16 × 2⁻¹⁴ in ~2 clocks/weight
-
-Sign `<<12` to bit 15, magnitude `<<9` to bits 11..9. All 16 E2M1 codes map
-exactly (0.5 → 0x0200 FP16-subnormal … 6.0 → 0x0E00). NVFP4 16-block scales
-are themselves E4M3 → decode via F1 → total constant 2⁻¹⁴·2⁻⁸ = 2⁻²², folded
-once into the per-expert global scale (`*4194304.0f`). Flagged: the four
-`nvfp4_pair*` shift snippets in the source consult were NOT covered by the
-consult's own unit tests (only F1/F3 were) — if we want F2, extend the
-benchmark's exhaustive test first.
-
-### F3 — NVFP4 → exact int8×2 dp4a, register-only LUT (lead's favorite too)
-
-Every E2M1 value ×2 is an exact int8: ±{0,1,2,3,4,6,8,12}. A 32-byte SGPR
-pair is a 1-clock `v_perm_b32` LUT (0 LDS, 0 cache, −0.0→0 handled):
+The same exponent geometry with a 2-bit exponent (bias 1) and a 1-bit
+mantissa: all 16 codes map exactly onto FP16 times 2⁻¹⁴. NVFP4 block
+scales are themselves E4M3, so decoding them with F1 gives one constant
+factor of 2⁻²² to fold into the per-tensor scale.
 
 ```cpp
 __device__ __forceinline__ int32_t nvfp4_lo4_to_i8x4_x2(uint32_t raw) {
@@ -98,213 +88,13 @@ __device__ __forceinline__ int32_t nvfp4_lo4_to_i8x4_x2(uint32_t raw) {
 // 16-block = 2x sdot4 (w_even/x_even, w_odd/x_odd), block scale folds the *0.5
 ```
 
-Lead's check: LUT constants {0,1,2,3|4,6,8,12} / {0,−1,−2,−3|−4,−6,−8,−12}
-verified exact. Why NOT F3 for FP8: E4M3 dynamic range ~230000:1 vs int8's
-127:1 — clean split: **FP4 → dp4a, FP8 → fdot2**.
+### F3 — NVFP4 → int8 × 2 for dp4a, lookup in registers
 
-### ⚠ Known implementation risk (must clear at Stage 0)
-
-`__builtin_amdgcn_perm(s0, s1, sel)` byte-selector index convention (which
-argument is indexed by nibbles 0–7 vs 8–15, and LSB/MSB nibble order) must be
-validated in hardware — the consult's selectors (`0x01040004u`,
-`0x03040204u`, SGPR LUT pairs) encode a specific convention that may need
-swapping/remapping on our compiler. The math identities are convention-
-independent; only the selector constants can be wrong. The exhaustive unit
-test catches any such error immediately.
-
-Also: FP16 denormals must stay enabled (0x0200 = FP4's ±0.5; 7 smallest FP8
-values are FP16-subnormals). Never build with denormal-flush flags for these
-kernels; if the benchmark reports flushed subnormals, fix flags (consult
-suggests `-fgpu-denormal-fp-math-f32=preserve-sign`-family controls).
-
-## 3. Stage plan (execution order, each stage gated)
-
-- **Stage 0 — benchmark gate.** Save `bench_rdna2_fp4_fp8.hip` (full source:
-  §7 of this file, also worth committing as `bench/` material). Build with
-  `hipcc -O3 --offload-arch=gfx1030 -mwavefrontsize32 bench_rdna2_fp4_fp8.hip`
-  (gfx1031/1032 for 6700/6600 class). ACCEPTANCE: unit tests 1–3 all PASS
-  bit-exact incl. subnormals; GEMV check max_abs_err ~1e-5 (FP32 add order
-  only), rel_L2 vs FP32-X in the ~0.1% band expected of Q8_0 activations;
-  cold NVFP4 M=1 within ~75–88% of the measured raw uint4 read peak; hot
-  (Infinity Cache) BW well above VRAM peak → proves ALU cost is hidden.
-  **STOP and re-derive if anything fails. Post the numbers before proceeding.**
-- **Stage 1 — formats.** New `FrozenWeightDtype` values
-  (`FROZEN_NVFP4`, `FROZEN_MXFP8`) in `DeviceFrozenGGUFMatrix`; zero-upcast
-  loader (bytes stay exactly as on disk); slab layout with align256 strides
-  goes through the existing residency planner (K%16==0 / K%32==0 constraints
-  asserted per tensor; `HostGGUFLayerWeights` gains NVFP4/MXFP8 GGUF readers).
-- **Stage 2 — forward.** NT GEMM kernels (F3+dp4a / F1+fdot2) integrated via
-  the existing `mat_for()` layer-view boundary (Phase A/C pattern — zero
-  call-site churn), LDS-packed activations, per-32-block scale folding.
-- **Stage 3 — backward.** dX = dY·W (NN) via 32×32 LDS tiles: unpack W-tile
-  along K (where scales live) with F1/F2, store TRANSPOSED into LDS with +1
-  padding (`s_W[32][33]`), run the tile GEMM in fp16-vdot2; dW-LoRA grads in
-  FP16/FP32 (never dp4a on dY — gradient dynamic range, see §6 crux 2).
-- **Stage 4 — QAT snap.** Final ~20% of steps: forward through
-  `Q_NVFP4(W_base + (α/r)·BA)` with straight-through estimator; export snaps
-  loss-free onto the E2M1 grid → output GGUF runs on the same Stage-2 kernels.
-- **Stage 5 — gates.** New PART(s): NVFP4/MXFP8 quant-format round-trip +
-  finite-difference gradient gates for the new backward paths; extend
-  MERGE-CHECKLIST with the standing-regression rows for the new dtypes and
-  the denormal-flags trap. Full suite green before any commit lands.
-
-## 4. Hard constraints (repo rules — unchanged)
-
-Single file, dual compile (HIP + host-stub; host path may stub the FP4/FP8
-kernels CPU-side for bit-diff). Suite staging instances stay untouched
-(regression oracle). Keep the v1.5.2–v1.5.4 memory engine: one persistent
-slab + align256 offsets, no per-batch churn, no managed in the training path,
-no `hipHostRegister`, hipMemsetAsync only, size_t offsets, resident-first
-with streaming fallback, sync-default execution (dual-stream stays opt-in).
-Note: machine now runs a **downgraded ROCm** (was 10.1.0; the libamdhip64
-misaligned-YMM defect motivated `../rocm10-defect-kit/` — re-run its probe
-after the downgrade; the formulas here are pure ISA and ROCm-version-
-independent, but rebuild everything and re-baseline the suite).
-
-## 5. Trainer-mode reality check (from the consult, numbers theirs)
-
-| mode | verdict on RX 6000 16 GB | VRAM | speed |
-|---|---|---|---|
-| QLoRA on native NVFP4/MXFP8 | **build first — biggest lever** | base 4/8-bit + ~100–300 MB adapters/AdamW | ~2–3× FP32 |
-| QAT-LoRA + STE snap | gold standard when the output must be a clean NVFP4 GGUF | same | ≈ QLoRA |
-| full FP4/FP8 fine-tune | only 1B–3B models (or CPU-AdamW offload) | 12–16 B/param master+AdamW | compute-bound, NVFP4 saves nothing |
-
-Why full FT fails without FP32 master weights: typical gradient steps
-(10⁻⁵–10⁻³) are far below one E2M1 step (0.5 × block scale) — training
-starves. Even NVIDIA's NVFP4 QAT pipeline never updates 4-bit weights
-directly.
-
-Three cruxes moving decode GEMV → training GEMM: (1) **transpose trap** —
-dX reduces along N, across scale blocks → tiled LDS unpack-and-transpose;
-(2) **forward may dp4a, backward wants fp16-vdot2** with dynamic loss
-scaling (~35–42 TFLOPS on RX 6800/6900 XT); (3) **STE-QAT snap** (§3
-Stage 4). Bonus for looped MoE: shared vs per-pass LoRA adapters
-(A_p, B_p, p∈{1,2,3}) — per-pass = more capacity, still tiny VRAM.
-
-## 6. Expected Stage-0 numbers (consult's targets for RX 6800-class)
-
-- Cold (128-expert pool rotation, 365 MiB NVFP4 / 675 MiB MXFPB — defeats the
-  128 MiB Infinity Cache): NVFP4 M=1 ≈ 55–68 µs (75–88% of real uint4 read
-  peak); NVFP4 M=4 ≈ 17–21 µs/token; MXFP8 similar band.
-- Hot (Infinity Cache): BW above raw VRAM peak (700–1100+ GB/s effective) —
-  the proof that F1/F3 cost ~0 ALU.
-
-## 7. ORIGINAL CONSULT — verbatim source (unedited, authoritative spec)
-
-> The text below is the complete conversation this goal was saved from.
-> It is the specification; §0–§6 above is only its index.
-
-### Consult part 1 — the three formulas
-
-du bist ja sehr kreativ und weißt viel. gibt es eine formel um fp4 oder fp8
-instructionen in code paths to zu umleiten dass diese gelesen werden können
-wie fp16 oder dp4a ohne emulation? fast gleiche performance ohne ständiges
-hin und her konvertieren?
-
-Ja – genau dafür gibt es drei extrem elegante Bit-Identitäten, mit denen du
-FP8 (E4M3) und FP4 (NVFP4 / E2M1) auf RDNA2 ohne Software-Emulation, ohne
-Speicher-Lookup-Tables und ohne Branches direkt in die nativen
-`v_dot2_f32_f16`- und dp4a (`v_dot4_i32_i8`)-Pipelines fütterst.
-
-Der Grund, warum du damit im Decode fast 100 % native Performance bekommst:
-Deine RX 6000 ist beim Decode brutal speicherbandbreiten-limitiert
-(~512 GB/s vs. ~40 TFLOPS FP16 / ~80 TOPS dp4a). Pro geladenem Byte stehen
-dir 40–70 freie VALU-Takte zur Verfügung – 1,5 bis 2 Ein-Takt-Bit-Ops pro
-Gewicht verschwinden komplett im Schatten der VRAM-Latenz.
-
-**Formel 1: FP8 (E4M3 / MXFP8) → bit-exaktes FP16 in 4 Takten (× 2^-8-Invariante)**
-
-Vergleiche das Bit-Layout von FP8 E4M3 (1 Sign | 4 Exp (Bias 7) | 3 Mantissa)
-mit FP16 (1 Sign | 5 Exp (Bias 15) | 10 Mantissa):
-
-Wenn du das Sign-Bit an Bit 15 lässt und die übrigen 7 Bits (Exp + Mantissa)
-einfach um 7 Bit nach links (auf Bit 13..7, mit 0 an Bit 14) schiebst,
-passiert etwas mathematisch Perfektes:
-
-- Jede normale FP8-Zahl: 2^(e−7)·(1+m/8) wird zu 2^(e−15)·(1+m/8) = 2⁻⁸×FP8
-- Jede subnormale FP8-Zahl (e = 0): 2⁻⁶·(m/8) wird zu 2⁻¹⁴·(m/8) = 2⁻⁸×FP8
-- Null (±0.0): bleibt exakt ±0.0
-
-Das Ergebnis ist für alle 254 numerischen FP8-Werte (inkl. Subnormals!)
-bit-exakt um genau 2⁻⁸ = 1/256 skaliert. Du konvertierst also nie zurück –
-sondern faltest einmal am Ende des 32er-Blocks × 256 kostenlos in den
-MXFP8-ue8m0-Exponenten ((ue8m0 + 8) << 23)!
-
-RDNA2-Code (2 FP8-Gewichte → __half2 für v_dot2_f32_f16 in 4 Takten):
-
-```cpp
-// raw4 hält 4x FP8-E4M3-Gewichte (b3 b2 b1 b0).
-// 1) 2 Bytes mit Null-Lücken platzieren via 1-Takt-Befehl v_perm_b32 -> [b1, 0x00, b0, 0x00]
-// 2) Sign bleibt an Bit 15/31, E+M wandern 1 Bit nach rechts auf Bit 13..7 / 29..23:
-__device__ __forceinline__ __half2 fp8_lo2_to_half2_scaled(uint32_t raw4) {
-    const uint32_t u  = __builtin_amdgcn_perm(0u, raw4, 0x01040004u); // 1 Takt
-    const uint32_t h2 = (u & 0x80008000u) | ((u >> 1) & 0x3F803F80u); // 3 Takte
-    return *reinterpret_cast<const __half2 *>(&h2);
-}
-// Für die oberen beiden Bytes b3, b2 einfach Selector 0x03040204u nehmen!
-// Und der MXFP8 ue8m0-Blockscale schluckt das * 256.0f komplett kostenlos:
-__device__ __forceinline__ float decode_mxfp8_scale_x256(uint8_t ue8m0) {
-    return __uint_as_float(static_cast<uint32_t>(ue8m0 + 8u) << 23); // 2 Takte
-}
-// Inner Loop (akkumuliert direkt in FP32, kein FP16-Underflow!):
-// acc = __builtin_amdgcn_fdot2(fp8_lo2_to_half2_scaled(raw4), x_h2, acc, false);
-```
-
-**Formel 2: FP4 (NVFP4 / E2M1) → bit-exaktes FP16 in ~2 Takten/Gewicht (× 2^-14-Invariante)**
-
-Dieselbe Exponent-Geometrie funktioniert exakt genauso für NVFP4
-(1 Sign | 2 Exp (Bias 1) | 1 Mantissa):
-
-Schiebe Sign auf Bit 15 (<< 12) und E2M1 auf Bits 11..9 (<< 9):
-
-- 001 (FP4-Subnormal 0.5) → 0x0200 (FP16-Subnormal 2⁻¹⁴×0.5)
-- 010 (1.0) → 0x0400 (2⁻¹⁴×1.0) ... bis 111 (6.0) → 0x0E00 (2⁻¹⁴×6.0)
-
-Alle 16 Werte von NVFP4 werden ohne eine einzige Tabelle bit-exakt auf
-2⁻¹⁴×FP4 abgebildet. Und der Clou bei NVFP4: Die 16er-Block-Scales sind
-selbst FP8 E4M3! Decodierst du sie mit Formel 1 (× 2⁻⁸), ergibt sich
-insgesamt nur ein konstanter Faktor 2⁻¹⁴·2⁻⁸ = 2⁻²² – den faltest du einmal
-beim Laden in den Per-Expert-Global-Scale (global_scale *= 4194304.0f).
-
-```cpp
-// Pre-pack beim Laden (0 Extra-Bytes): w0 in Bit 3..0, w1 in Bit 19..16, w2 in 7..4, w3 in 23..20 ...
-// 8 NVFP4-Gewichte in 1x uint32_t -> 4x __half2 in insgesamt 15 Ein-Takt-Ops (1,88 Takte/Gewicht!):
-__device__ __forceinline__ __half2 nvfp4_pair0_to_half2(uint32_t raw8) {
-    const uint32_t h2 = ((raw8 & 0x00080008u) << 12) | ((raw8 & 0x00070007u) << 9);
-    return *reinterpret_cast<const __half2 *>(&h2);
-}
-__device__ __forceinline__ __half2 nvfp4_pair1_to_half2(uint32_t raw8) {
-    const uint32_t h2 = ((raw8 & 0x00800080u) << 8)  | ((raw8 & 0x00700070u) << 5);
-    return *reinterpret_cast<const __half2 *>(&h2);
-}
-__device__ __forceinline__ __half2 nvfp4_pair2_to_half2(uint32_t raw8) {
-    const uint32_t h2 = ((raw8 & 0x08000800u) << 4)  | ((raw8 & 0x07000700u) << 1);
-    return *reinterpret_cast<const __half2 *>(&h2);
-}
-__device__ __forceinline__ __half2 nvfp4_pair3_to_half2(uint32_t raw8) {
-    const uint32_t h2 =  (raw8 & 0x80008000u)        | ((raw8 & 0x70007000u) >> 3);
-    return *reinterpret_cast<const __half2 *>(&h2);
-}
-```
-
-Ein wichtiger Haken bei Formel 1 & 2 (Denormals!): 0x0200 (FP4 ±0.5) und die
-7 kleinsten FP8-Werte sind FP16-Subnormals. Auf RDNA2-HIP sind FP16-Denormals
-standardmäßig aktiv (werden also korrekt erhalten) – aber niemals mit
-Compiler-Flags bauen, die FP16-Denormals auf Null flushen (sonst verschwindet
-jedes ±0.5!). Unter Vulkan zwingend SPV_KHR_float_controls (DenormPreserve
-für FP16) setzen.
-
-**Formel 3: FP4 (NVFP4) → exaktes dp4a (v_dot4_i32_i8) rein in Registern (mein Favorit für RDNA2!)**
-
-Wenn du weder Denormal-Risiko noch FP16-Limit willst und die vollen 4×-INT8-TOPS
-(dp4a) deiner RX 6000 nutzen willst, hilft eine noch simplere Eigenschaft von NVFP4:
-
-Die 16 Werte von E2M1 sind ±{0, 0.5, 1, 1.5, 2, 3, 4, 6}. Multipliziert mit 2
-ist jeder einzelne FP4-Wert eine exakte int8-Ganzzahl: ±{0, 1, 2, 3, 4, 6, 8, 12}.
-
-Und weil 8 Bytes exakt in zwei 32-Bit-Register passen, macht RDNA2s
-`v_perm_b32` daraus eine 1-Takt-Hardware-Lookup-Table rein in SGPRs
-(0 LDS, 0 L0-Cache, 0 Speicherzugriffe, inklusive -0.0 → 0!):
+Every E2M1 magnitude times 2 is an exact integer — 0, 1, 2, 3, 4, 6, 8, 12 —
+so four nibbles become four signed bytes through a byte-permute
+instruction used as an 8-byte lookup table. No memory lookup, no FP16
+subnormals, and the full int8 dot-product rate. This does not carry over to
+FP8: E4M3 spans about 230,000 : 1, an int8 only 127 : 1.
 
 ```cpp
 // Wandelt 4 NVFP4-Nibbles (in den Low-Nibbles der 4 Bytes von raw) in 4x int8 -> direkt für sdot4!
@@ -329,59 +119,59 @@ __device__ __forceinline__ int32_t nvfp4_lo4_to_i8x4_x2(uint32_t raw) {
 // dot         = __builtin_amdgcn_sdot4(nvfp4_lo4_to_i8x4_x2(raw >> 4), x_q8_1, dot, false);
 ```
 
-(Und warum geht derselbe dp4a-Trick nicht für FP8 E4M3? Weil FP8 E4M3 einen
-Dynamikbereich von ~230.000 : 1 hat (0.002 bis 448), ein 8-Bit-Integer aber
-nur 127 : 1. Deshalb die saubere Arbeitsteilung: FP4 → dp4a (Formel 3) und
-FP8 → v_dot2_f32_f16 (Formel 1)!)
+### Risks to clear first
 
-**Realistische Performance-Einschätzung auf deiner RX 6000**
+- **Byte-selector convention.** The permute selectors above encode one
+  particular reading of `__builtin_amdgcn_perm`'s arguments. The math is
+  independent of it; the constants are not. The benchmark's exhaustive unit
+  tests catch a wrong convention immediately.
+- **FP16 subnormals must survive.** `0x0200` is NVFP4's ±0.5 and the seven
+  smallest FP8 magnitudes are FP16-subnormal. These kernels must never be
+  compiled with flush-to-zero flags.
+- **F2 is untested by the benchmark** as written; its unit test needs
+  extending before F2 is relied upon.
 
-| Workload | FP4 via Formel 3 (v_perm_b32 + dp4a) | FP8 via Formel 1 (Bit-Shift + fdot2) | Warum? |
-|---|---|---|---|
-| Decode (M = 1..4, inkl. DSpark) | ~95–100 % von nativer Hardware (voll am VRAM-Limit) | ~95–100 % von nativer Hardware (voll am VRAM-Limit) | 1,5–2 VALU-Takte/Gewicht werden komplett hinter dem VRAM-Fetch versteckt |
-| Prefill (Tiled GEMM, M >= 64) | ~85–95 % von reinem INT8-dp4a (4× FP32-Peak) | ~85–95 % von reinem FP16-fdot2 (2× FP32-Peak) | In einer 32×32-Tile-GEMM entpackst du den Gewichts-Tile 1× ins LDS/Register und verwendest ihn für alle 32–64 Tokens wieder → Entpack-Kosten fallen auf unter 5 %! |
+### Using them for training
 
-Das Spannende für dich bei Inkling 2 Mini: Mit Formel 3 (NVFP4 → dp4a) für
-Layer 0–19 und Formel 1 (MXFP8 → FP16) für Layer 20–23 könntest du auf deiner
-RX 6000 theoretisch sogar den originalen Thinking-Machines-Checkpoint (bzw.
-das Basalt-Pack) bit-exakt ohne Requantisierung fahren – im Decode praktisch
-genauso schnell wie IQ4_NL, aber mit KLD 0.003 statt 0.010! Für dein 16-GB-VRAM
-Budget inklusive 100K+ Kontext bleibt UD-IQ3_XXS wegen der 11,66 GB
-Gesamtgröße trotzdem kompakter – aber die beiden Formeln gehören definitiv in
-deine RDNA2-Toolbox, weil immer mehr neue Modelle (Inkling 2, Qwen3.8,
-Nemotron 3.5) nativ als NVFP4 + MXFP8 erscheinen.
+| Mode | Feasibility | Why |
+|---|---|---|
+| QLoRA on a frozen NVFP4/MXFP8 base | The largest win; builds on everything above | Base stays in its 4/8-bit format; adapters and heads train as today |
+| QAT-LoRA with a final "snap" | Preferred when the output must be NVFP4 again | Train normally for ~80 % of the steps, then forward through a fake-quantized merged weight with a straight-through estimator, so the export lands on the E2M1 grid without a second loss |
+| Full-parameter training in FP4/FP8 | Out of scope | A gradient step (10⁻⁵–10⁻³) is far below one E2M1 step. Without FP32 master weights and AdamW moments the training starves — this holds on hardware with native FP4 too |
 
-Soll ich dir den kompletten RDNA2-NVFP4-dp4a-GEMV-Kernel (inkl. E4M3-Blockscale
-über Formel 1 + Per-Expert-Scale) als Drop-in-Benchmark für deine RX 6000
-zusammenschreiben?
+Three things differ from the decode kernels above:
 
-Ja.
+1. **The backward input gradient reduces across scale blocks** (dX = dY·W
+   reduces along the output dimension, not along K). Unpack a weight tile
+   along K, where the scales live, and store it transposed in local memory
+   with one-element padding; then run an ordinary FP16 tile GEMM. The
+   unpack happens once per 32–64 tokens.
+2. **The backward pass wants FP16 with FP32 accumulation** and loss
+   scaling. Gradients span many orders of magnitude; int8 quantization of
+   dY adds noise that stalls the loss.
+3. **Keep the formats intact on load.** A loader that dequantizes to FP16
+   doubles or quadruples the model for no benefit.
 
-### Consult part 2 — the benchmark (Stage-0 gate source)
+### Plan, each stage gated
 
-Schreib mir einen vollständigen, eigenständigen HIP-Microbenchmark für RDNA2
-Wave32, der Formel 3 (NVFP4 via v_perm_b32 + sdot4) und Formel 1 (FP8 E4M3
-Block-Scale) verifiziert und die echte GB/s-Auslastung auf meiner RX 6000 misst.
+0. Benchmark passes on the target GPU (below).
+1. New weight formats and a loader that leaves the bytes as they are.
+2. Forward kernels, attached through the layer-view table so no call site
+   changes.
+3. Backward kernels via transposed local-memory tiles.
+4. The QAT snap.
+5. New self-test parts: format round trips and finite-difference gates for
+   the new backward kernels.
 
-Speichere den Code als `bench_rdna2_fp4_fp8.hip`. Die Datei braucht keinerlei
-externe Bibliotheken und führt drei Prüfungen auf deiner RX 6000 aus:
+### Stage 0 — the benchmark (not yet run)
 
-1. Bit-exakter GPU-Unit-Test für alle 16 NVFP4-Codes (Formel 3 via
-   v_perm_b32) und alle 254 endlichen FP8-E4M3-Codes inkl. Subnormals
-   (Formel 1 – erkennt sofort, falls Treiber/Compiler FP16-Denormals falsch
-   flushen).
-2. End-to-End-GEMV-Verifikation auf
-   Inkling-2-Mini-gate_up-Dimension (8 Experts × 2304 × 2304) gegen eine
-   CPU-Referenz – ohne Nibble-Umordnung der NVFP4-Gewichte
-   (Standard-Safetensors-/GGUF-Layout, durch Even/Odd-Packen von x_q8 im
-   Aktivierungs-Quantizer).
-3. Echter Bandbreiten-Benchmark (Cold VRAM vs. Hot Infinity Cache): Da RDNA2
-   bis zu 128 MiB Infinity Cache hat, allokiert der Test einen vollen
-   128-Expert-Pool (~365 MiB NVFP4 / ~675 MiB MXFP8) und rotiert durch die
-   Experten, um die echte VRAM-Auslastung gegen eine rohe uint4-Read-Baseline
-   für M = 1 (Decode) und M = 4 (DSpark) zu messen.
+A standalone program with three checks: exhaustive unit tests of F1 and F3
+on the GPU (16 FP4 codes, 254 finite FP8 codes including subnormals), an
+end-to-end matrix-vector product against a CPU reference, and a bandwidth
+benchmark that rotates through a pool of experts large enough to defeat the
+128 MiB cache.
 
-Kompilieren & Ausführen:
+Build and run:
 
 ```bash
 # RX 6800 / 6800 XT / 6900 XT / 6950 XT -> gfx1030
@@ -390,6 +180,17 @@ Kompilieren & Ausführen:
 hipcc -O3 --offload-arch=gfx1030 -mwavefrontsize32 bench_rdna2_fp4_fp8.hip -o bench_rdna2_fp4_fp8
 ./bench_rdna2_fp4_fp8
 ```
+
+On ROCm 7.2, `hipcc` rejects `-mwavefrontsize32`; gfx1030 has a 32-wide
+wavefront by default, so the flag can simply be dropped there. With that,
+the source below compiles cleanly — it has **not** been run.
+
+It passes when all three unit tests report bit-exact results, no subnormal
+was flushed to zero, and the cold-cache bandwidth lands in the expected
+range (on an RX 6800: roughly 75–88 % of a raw read for a single token).
+Treat any other outcome as a reason to stop and re-derive.
+
+#### Source
 
 ```cpp
 #include <hip/hip_runtime.h>
@@ -1026,138 +827,3 @@ int main() {
     return 0;
 }
 ```
-
-Worauf du bei der Ausgabe achten solltest:
-
-- Unit-Tests 1–3: Alle drei müssen PASS (bit-exakt) melden und
-  [GEMV Check] eine max_abs_err um ~1e-5 (reine FP32-Additionsreihenfolge)
-  zeigen. Falls Subnormals > 0 gemeldet wird, zwinge FP16-Denormals explizit
-  über `-fgpu-denormal-fp-math-f32=preserve-sign` / `-munsafe-fp-atomics` aus.
-- Realistische Zielwerte (Cold VRAM):
-  - RX 6800 / 6900 XT (~440–470 GB/s realer Read-Peak): NVFP4 M=1 Cold sollte
-    bei ~55–68 µs (~75–88 % VRAM-Peak) liegen; NVFP4 M=4 Cold (DSpark) nur
-    knapp darüber (~65–85 µs → ~17–21 µs pro Token!).
-  - RX 6700 XT (~330–350 GB/s realer Read-Peak): NVFP4 M=1 Cold bei ~75–90 µs,
-    M=4 bei ~22–28 µs pro Token.
-- Hot-Zeile (Infinity Cache): Zeigt dir direkt, ob die ALU-Instruktionen
-  (v_perm_b32 + sdot4 bzw. fdot2) wirklich nicht bremsen – liegt Hot deutlich
-  über Peak VRAM (z. B. 700–1100+ GB/s), ist der Beweis erbracht, dass die
-  beiden Zero-LUT-Formeln auf deiner Karte zu 100 % speicherbandbreiten-
-  limitiert sind und null Emulations-Strafe kosten.
-
-Wenn du die Ausgabe von deiner Karte hier reinpostest, sehen wir sofort, ob
-noch Luft bei der Occupancy (__launch_bounds__ / 2 Zeilen pro Wave32) ist
-oder ob du schon voll am Hardware-Limit klebst.
-
-das wäre natürlich ein traum wenn das aufgeht weil nvidia momentan nvfp4
-quants rausbringt die quant aware training sind.
-
-### Consult part 3 — trainer integration (QLoRA / QAT / full-FT reality check)
-
-und diese direkt laufen zu lassen auf meinen forks wäre sehr cool und dann
-frage ich mich auch ob ich meinen cpp llm gguf trainer dafür verwenden kann.
-und auch modelle direkt trainieren kann die in fp8 oder fp4 oder mxfp8
-trainiert worden.
-
-Ja – für QLoRA und QAT-LoRA auf eingefrorenen NVFP4-/MXFP8-Modellen geht das
-in deinem C++-GGUF-Trainer extrem gut auf. Für Full-Parameter-Training direkt
-in FP4/FP8 gibt es dagegen eine harte mathematische Grenze, an der selbst
-NVIDIA auf Blackwell nicht vorbeikommt.
-
-**1. Die drei Trainings-Modi im Realitäts-Check (RX 6000, 16 GB VRAM)**
-
-| Modus in deinem C++-Trainer | Machbarkeit auf RX 6000 | VRAM-Bedarf (z. B. 14B–26B) | Rechen-Geschwindigkeit | Urteil |
-|---|---|---|---|---|
-| QLoRA auf nativem NVFP4 / MXFP8 (Basis eingefroren, Adapter A,B in FP16/FP32) | Hervorragend | Basis in 4/8-Bit + ~100–300 MB Adapter/AdamW | ~2×–3× schneller als FP32 (über Tiled fdot2 / dp4a) | Sofort bauen – größter Hebel! |
-| QAT-LoRA mit STE-Merge (Adapter am Ende sauber in NVFP4 zurückfalten) | Sehr gut | Gleich wie QLoRA + winziger STE-Overhead | Fast identisch zu QLoRA | Goldstandard, wenn du danach wieder eine reine NVFP4-GGUF willst |
-| Full Fine-Tuning / Pretraining direkt in NVFP4/FP8 | Nur für sehr kleine Modelle (1B–3B) | 12–16 Byte/Param für FP32 Master-Weights + AdamW (m, v)! | Compute-limitiert (~40 TFLOPS FP16 auf 6800/6900 XT) | NVFP4 spart keinen Optimizer-RAM |
-
-Warum Full-Training ohne FP32-Master-Weights scheitert: Selbst NVIDIAs eigene
-NVFP4-QAT-Pipeline aktualisiert niemals direkt die 4-Bit-Gewichte. Ein
-typischer Gradient-Schritt liegt bei 10⁻⁵ bis 10⁻³ – weit unter der kleinsten
-Stufe von E2M1 (0.5 mal Block-Scale) oder E4M3. Ohne FP32-Master-Weights
-(plus AdamW-Momente m und v) verhungert das Training sofort. Bei einem
-26B-Modell wären allein die Master-Weights + AdamW über 300 GB – bei einem
-1B–3B-Modell (oder mit CPU-AdamW-Offload) kannst du dagegen echtes
-QAT-Training auch auf deiner RX 6000 fahren.
-
-**2. Die 3 technischen Knackpunkte für deinen C++-GGUF-Trainer**
-
-Wenn du deine Formel-1- und Formel-3-Unpacker vom Inference-GEMV (M = 1) in
-deinen C++-Trainer (M = Batch × SeqLen) übernimmst, musst du genau drei
-Dinge anders bauen als beim Decode:
-
-Knackpunkt 1 — **Die Transpose-Falle im Backward-Pass** (dX = dY·W):
-Im Forward-Pass rechnest du Y = X·Wᵀ – die Reduktion läuft entlang K, also
-exakt entlang der 16er-NVFP4- und 32er-MXFP8-Scale-Blöcke. Im Backward-Pass
-für den Eingangs-Gradienten brauchst du aber dX = dY·W – hier reduzierst du
-entlang N, also quer zu den Scale-Blöcken! Jedes Element in deiner
-Reduktions-Spalte hat plötzlich seinen eigenen E4M3-Blockscale, sodass ein
-direktes dp4a über 4 Elemente scheitert.
-
-Die elegante RDNA2-Lösung (Tiled LDS Unpack & Transpose): Da Training eine
-GEMM (M = 512..4096) ist, lädst du einen 32×32-Gewichts-Tile aus W_NVFP4
-bzw. W_MXFP8 in die Workgroup: Jede Wave entpackt ihre 16er-/32er-Zeilen
-entlang K (wo der Block-Scale gilt!) mittels Formel 1 / Formel 2 direkt zu
-FP16 (multipliziert mit dem Block-Scale) und schreibt den Tile transponiert
-ins LDS (s_W[32][33] mit +1 Padding gegen Bankkonflikte). Danach laufen alle
-32–64 Tokens der Sequenz als ganz normale, hochoptimierte
-FP16-v_dot2_f32_f16-Tile-GEMM über diesen LDS-Tile. Kosten: Das Entpacken
-passiert nur einmal pro 32–64 Tokens – der Entpack-Overhead fällt im gesamten
-Backward-Pass auf unter 3–5 %.
-
-Knackpunkt 2 — **Forward darf dp4a, Backward will FP16 (v_dot2_f32_f16)**:
-Forward (Y = X·Wᵀ): Aktivierungen X sind gutmütig. Hier kannst du wahlweise
-Formel 3 (NVFP4 → dp4a) oder Formel 2 (NVFP4 → FP16 fdot2) nutzen. Backward
-(dX und dW-LoRA): Gradienten dY haben riesige Dynamikspannen und winzige
-Werte (10⁻⁶ bis 10¹). Q8_0/dp4a auf dY erzeugt starkes Quantisierungsrauschen
-und lässt Loss-Kurven stagnieren. Sauberste Architektur für RDNA2: Nutze im
-Training durchgängig FP16-GEMM mit FP32-Akkumulation (v_dot2_f32_f16) +
-dynamischem Loss-Scaling. Auf einer RX 6800/6900 XT bekommst du damit stabile
-~35–42 TFLOPS (doppelte FP32-Rate!), und dank Formel 1 & 2 entpacken sich
-sowohl NVFP4 als auch MXFP8 in 2–4 Takten direkt in genau dieses FP16-Format.
-
-Knackpunkt 3 — **QAT-sauberes Zurück-Mergen in NVFP4 (STE-QAT-LoRA)**: Der
-große Vorteil von NVIDIAs QAT-NVFP4-Checkpoints ist, dass ihre Gewichte genau
-auf das E2M1-Gitter eintrainiert sind. Wenn du nach normalem QLoRA einfach
-W_merged = W_base + (α/r)·BA naiv nach NVFP4 zurückquantisierst, verlierst du
-einen Teil der Fine-Tuning-Qualität. Mit STE-QAT-LoRA in deinem C++-Trainer
-(inspiriert von QA-LoRA / QAT-Adaptern) umgehst du das komplett: Phase 1
-(erste ~80 % der Steps): Normales QLoRA – W_base bleibt eingefroren in
-NVFP4/MXFP8, nur A und B werden trainiert (super schnell, weil W_base nie
-angefasst wird). Phase 2 (letzte ~20 % der Steps – „QAT-Snap"): Für die
-Adapter-Skalen oder gemergten Blöcke schiebst du im Forward-Pass eine
-Fake-Quant-Projektion auf das echte NVFP4-16er-Gitter rein:
-W̃ = Q_NVFP4(W_base + (α/r)·BA), ∂W̃/∂(BA) = 1 (Straight-Through Estimator).
-Beim Export nach dem Training snapt W_merged dann verlustfrei auf das
-NVFP4-Gitter – und deine GGUF-Datei läuft danach mit denselben
-Zero-LUT-RDNA2-Kernels weiter.
-
-**3. Warum dein C++-Trainer hier sogar einen Vorteil gegenüber PyTorch hat**
-
-In PyTorch / bitsandbytes / unsloth ist AMD RDNA2 beim NVFP4-/MXFP8-Fine-Tuning
-aktuell eine Katastrophe, weil fast alle QAT-/FP4-Kernels (transformer-engine,
-modelopt, triton-fp4) hart auf CUDA sm_90 / sm_120 verdrahtet sind und auf
-gfx1030 auf extrem langsames PyTorch-Eager-FP32 zurückfallen.
-
-In deinem eigenen C++-GGUF-Trainer brauchst du dafür dagegen nur vier
-überschaubare Bausteine:
-
-1. Zero-Upcast-Loader: Basis-Tensoren (NVFP4 / MXFP8) bleiben exakt so im
-   VRAM liegen wie beim Inference-Loader – du verschwendest kein einziges
-   Byte durch Dequantisieren beim Laden.
-2. Ein einziger gemeinsamer Tiled-GEMM-Kernel (M × N × K) mit zwei Modi:
-   NT-Modus (Forward X·Wᵀ): Formel 1/2 entpackt W-Tile direkt in
-   Register/LDS → v_dot2_f32_f16. NN-Modus (Backward dY·W): Formel 1/2
-   entpackt W-Tile entlang K und legt ihn transponiert ins LDS →
-   v_dot2_f32_f16.
-3. Winzige LoRA-Pfade (A, B in FP16/FP32): Laufen über deinen normalen
-   FP16/FP32-Matmul + FP32-AdamW + Activation-Checkpointing (sonst fressen
-   die Aktivierungen bei 48 Visits von Inkling 2 Mini den VRAM schneller auf
-   als die Gewichte!).
-4. Spezial-Bonus für Inkling 2 Mini (Looped Transformer): Weil Layer 6–17
-   dreimal durchlaufen werden, teilen sich alle drei Passes die
-   Basisgewichte, aber für starkes Fine-Tuning kannst du wahlweise geteilte
-   LoRA-Adapter (spart Parameter) oder Per-Pass-LoRA-Adapter (A_p, B_p für
-   p ∈ {1,2,3}) anhängen – das gibt dir enorme Lernkapazität bei winzigem
-   VRAM-Bedarf.

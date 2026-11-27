@@ -1,23 +1,13 @@
 #!/usr/bin/env python3
 """
 ===============================================================================
-PyTorch (.pt) / SafeTensors (.safetensors) <-> ROCm GGUF Trainer MMap (.rlora)
-+ Phase A Connection Bridge (Model Description Extractor, Tokenizer ID Bridge,
-  Zero-Dependency .safetensors Exporter, and 100-Row Parity Harness)
-===============================================================================
-Usage:
-  1. Extract exact model description from HF config.json (A1):
-     python3 pt_to_gguf_lora_bin.py extract-model-desc --config config.json --output model.model_desc
-
-  2. Tokenize text/JSONL into .rtok integer ID arrays for C++ S7 (A2):
-     python3 pt_to_gguf_lora_bin.py tokenize-bridge --tokenizer <hf_path> --input data.jsonl --output batch.rtok
-
-  3. Convert .rlora <-> .safetensors / .pt with bit-exact check (A3):
-     python3 pt_to_gguf_lora_bin.py to-rlora   --input adapter.safetensors --output adapter.rlora
-     python3 pt_to_gguf_lora_bin.py from-rlora --input trained.rlora       --output trained.safetensors
-
-  4. Run 100-row PyTorch vs. Native C++ parity test (A2 Gate):
-     python3 pt_to_gguf_lora_bin.py parity-100 --output-rlora parity_100.rlora
+Checkpoint converter and reference tools for rdna2-gguf-posttrainer.
+Needs NumPy. Subcommands (see --help):
+  to-rlora            --input X.safetensors|.pt|.npz --output X.rlora [--fp16]
+  from-rlora          --input X.rlora --output X.safetensors|.pt|.npz
+  extract-model-desc  --config config.json --output X.model_desc
+  parity-100          --output-rlora reference_100.rlora
+  three-arm-skew      (FP32 vs Q8_0 vs Q4_0 skew benchmark)
 ===============================================================================
 """
 

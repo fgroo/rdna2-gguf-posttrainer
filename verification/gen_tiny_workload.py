@@ -2,9 +2,14 @@
 """Generate a tiny synthetic queue-mode workload for the host-stub bit-diff:
 tiny.model_desc, tiny_weights.safetensors, tiny_train.rtok, tiny_val.rtok.
 Dims: D=128, H_q=4, H_kv=4 (Dh=32, D_kv=128), M_ffn=320, L=2, vocab=97."""
-import json, struct, sys, numpy as np
+import json, struct, sys
+import numpy as np
 
-OUT = sys.argv[1] if len(sys.argv) > 1 else "build_base"
+if len(sys.argv) != 2:
+    sys.exit("usage: gen_tiny_workload.py <outdir>")
+OUT = sys.argv[1]
+import os
+os.makedirs(OUT, exist_ok=True)
 D, Hq, Hkv, Dh, M, L, V = 128, 4, 4, 32, 320, 2, 97
 Dkv = Hkv * Dh
 rng = np.random.default_rng(1234)

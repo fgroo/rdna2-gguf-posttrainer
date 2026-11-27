@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
-"""Grad-accum equivalence pair:
-  A.rtok: seqs 0..1030 marked (~16.3k tokens -> 1 span), K=1 -> 1 step
-  B.rtok: A's seqs + seqs 1031..2059 markerless (~16.3k more -> 2nd span), K=2 -> 1 step
-Expected: B's post-step weights == A's post-step weights bit-for-bit
-(markerless span contributes exactly 0 grads and 0 questions)."""
+"""Gradient-accumulation equivalence pair (use with the weights and
+description from gen_tiny_workload.py):
+  accumA.rtok: 1024 marked sequences, 16380 tokens -> one batch, one step at --grad-accum 1
+  accumB.rtok: the same sequences twice           -> two batches, one step at --grad-accum 2
+Both runs compute the same objective. How closely their gradients agree
+depends on the number of questions per batch, because the K=1 path divides
+by it before the FP16 kernels (see "Gradient precision" in the README)."""
 import numpy as np, sys
 
-OUT = sys.argv[1] if len(sys.argv) > 1 else "build_base"
+if len(sys.argv) != 2:
+    sys.exit("usage: gen_accum_pair.py <outdir>")
+OUT = sys.argv[1]
+import os
+os.makedirs(OUT, exist_ok=True)
 rng = np.random.default_rng(4321)
 
 def write_rtok(path, rows, ids_by_row, mp_by_row, gold_by_row, vocab=97):

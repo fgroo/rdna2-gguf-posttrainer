@@ -1,170 +1,251 @@
-# ROCm DP4A + FP16 dot2 GGUF LoRA Trainer
+# rdna2-gguf-posttrainer
 
-Single-file HIP trainer for gfx1030 (RX 6800) + AMD X3D host. Validates itself:
-running the binary with no mode flags executes the full PARTs 1–9 gate suite
-and exits 0 only if every gate passes.
+**Post-training for GGUF-quantized transformers on AMD RDNA2 GPUs.** LoRA
+adapters, normalization gains and full-rank heads are trained on top of a
+*frozen* quantized base model, with supervised (SFT), reinforcement-learning
+(GRPO) and on-policy distillation objectives — in one C++/HIP program that
+checks its own gradients before every run.
 
-## Current version: **v1.5.4** (Phase C)
+The same source also builds as a plain OpenMP program that needs no ROCm
+installation, so the math can be verified on a CPU.
 
-| file | what it is |
-|---|---|
-| `rocm_dp4a_and_fp16_dot2_gguf_lora_trainer_v1.5.cpp` | **current source** (v1.5.3 + Phase C: double-buffered streaming fallback — zero-stream legacy-serial default, dual-stream prefetch opt-in; dual-compiles hipcc/g++) |
-| `HANDOFF-v1.5.4-phase-c.md` | v1.5.4 change list, ROCm 10.1.0 stream-creation forensics, Q5 crossover table, upstream-report draft |
-| `PHASE-C-PLAN.md` | Phase C design plan (patch specs + verification matrix) |
-| `verification/gen_green_workload.py` | GPU-green tiny workload generator (modernbert_tiny, impl-da recipe) + `--soak` 300-seq train set |
-| `HANDOFF-v1.5.3-phase-b.md` | v1.5.3 change list, slice-lifetime diet table, size_t audit, verification numbers |
-| `PHASE-B-PLAN.md` | Phase B design plan (patch specs + lifetime proofs) |
-| `HANDOFF-v1.5.2-phase-d-a.md` | v1.5.2 change list, verification numbers, known issues |
-| `HANDOFF-v1.5-queue-mode-bugs.md` | v1.5 queue-mode bug history (fixed by 362c704) |
-| `HANDOFF-v1.5.1-architecture-consult.md` | the redesign Q&A this implements (phases D→A→B→C) |
-| `HANDOFF-v1.5.1-long-sequence.md` | v1.5.1 queue enforcement |
-| `rocm_dp4a_trainer_v1.4_gpu` | v1.4-era binary (superseded) |
-| `rocm_dp4a_and_fp16_dot2_gguf_lora_trainer_v0.8..v1.3.cpp` | frozen prior versions, keep for reference/bisect |
-| `PART9-SPEC-lowrank-predictor.md` | PART 9 design spec (+ errata matching the shipped implementation) |
-| `served_model_runtime.model_desc` | model description input used by all modes |
-| `archive/` | one-off spikes and debug snapshots (`v13_bisect.cpp`, `wmma_rdna2_spike.cpp`) |
-| `merge-to-1.3/`, `merge_v13.py`, `MERGE-*.md` | how v1.3 was assembled (history) |
-| `pytorch_safetensors_to_64b_aligned_mmap_rlora_converter.py` | .rlora converter tool |
-| `GPU_FAULT_REPORT.md` | resolved GPU page-fault root cause + verification (keep) |
+> **Status: pre-release.** Validated on a single machine (Radeon RX 6800,
+> ROCm 7.2 and ROCm 10.1). Read [Limits and known issues](#limits-and-known-issues)
+> before relying on it.
 
-Author delivery note: v1.4 arrived as `rocm_gguf_lora_trainer_v1.4_laya_queue.cpp`;
-it was promoted into the uniform `rocm_dp4a_and_fp16_dot2_gguf_lora_trainer_*`
-series when PART 9 was integrated (2025-10-15).
+## Why
+
+- **Larger models on a 16 GB card.** The base model stays in its quantized
+  format (0.5–1.06 bytes per weight) and is never updated. Only adapters,
+  heads and their optimizer state are trained.
+- **Native RDNA2 math.** Quantized matrix products run on the hardware int8
+  dot product (`v_dot4_i32_i8`, "dp4a") and packed-FP16 dot product
+  (`v_dot2_f32_f16`, "fdot2") instructions. Weights are never dequantized
+  into an FP16 copy of the model.
+- **It proves itself.** A nine-part gate suite compares every kernel and
+  objective against finite differences and reference values, and exits
+  non-zero on any mismatch.
+- **No framework.** One C++ source file; HIP, OpenMP and pthread only.
+
+## What it can train
+
+The base model's weights are **never** updated. This is parameter-efficient
+post-training, not full fine-tuning.
+
+| Path | Trained parameters | Objectives | Status |
+|---|---|---|---|
+| **Queue mode** — the command-line trainer for real data | the whole option-marker decision head: two transformer layers, type embeddings, marker scorer | option-marker cross-entropy with a variable number of options per question; temperature calibration at the end of training | **production path**: validation, rolling checkpoints, resume, export |
+| **Main training loop** — description-driven | LoRA on the q, v and down projections of every layer, RMSNorm gains, per-layer embedding gates, classifier head | token cross-entropy, binary cross-entropy, GRPO (PPO clipping plus a reference-KL term), on-policy distillation (MOPD); Gated DeltaNet and Mixture-of-Experts LoRA layers | gradients verified by finite differences; runs end to end in the self-test at real scale — **no command line for real data yet** |
+| **Predictor training** — `--predictor-train` | a low-rank routing-predictor head | weighted binary cross-entropy, sparse updates | has a command line; trains from captured trace files ([docs/predictor-head.md](docs/predictor-head.md)) |
+
+## Requirements
+
+| | GPU build | Host build |
+|---|---|---|
+| Compiler | `hipcc` from a ROCm installation | `g++` (tested) or clang, with OpenMP |
+| Tested with | ROCm 7.2 (HIP 7.2) and ROCm 10.1 (HIP 7.16) | GCC on Linux |
+| Hardware | AMD RDNA2 — validated on Radeon RX 6800 (gfx1030, 16 GB). Queue mode refuses other GPUs unless `TRAINER_ALLOW_ANY_GPU=1` (untested elsewhere) | any x86-64 CPU with AVX2, F16C and FMA (tested on AMD Ryzen X3D) |
+
+Python 3 is needed only for the synthetic-workload generators (standard
+library) and for `tools/` (NumPy).
 
 ## Build
 
 ```bash
-hipcc -O3 -std=c++17 --offload-arch=gfx1030 -fopenmp -mavx2 -mf16c -mfma \
-    -o rocm_dp4a_trainer_v1.5_gpu rocm_dp4a_and_fp16_dot2_gguf_lora_trainer_v1.5.cpp -lpthread
-
-# CPU/OpenMP dual-compile (restored in v1.5.2)
-g++ -O3 -std=c++17 -fopenmp -mavx2 -mf16c -mfma \
-    -o rocm_dp4a_trainer_v1.5_omp rocm_dp4a_and_fp16_dot2_gguf_lora_trainer_v1.5.cpp -lpthread
+./build.sh          # both targets, about 20 seconds each
+./build.sh gpu      # build/rdna2-gguf-posttrainer      (HIP)
+./build.sh cpu      # build/rdna2-gguf-posttrainer-cpu  (host build)
 ```
 
-`-mavx2 -mf16c -mfma` are required: they activate the X3D AVX2+F16C host path
-(`RGGUF_HAS_X86_AVX2_SIMD`), including PART 9's `dot4_f16_f32`. Without them
-the trainer silently falls back to scalar fdot2 dots.
+`GPU_ARCH` selects another offload target (default `gfx1030`). The HIP build
+currently prints a few hundred compiler warnings; they are pre-existing and
+scheduled for removal.
 
-## Run
+## Quickstart
+
+### 1. Thirty seconds, no GPU
 
 ```bash
-# full self-check gate suite (PARTs 1-9), exit 0 == all gates pass
-./rocm_dp4a_trainer_v1.5_gpu served_model_runtime.model_desc
-
-# PART 9 standalone: train low-rank predictor head from captured traces
-./rocm_dp4a_trainer_v1.5_gpu --predictor-train \
-    --warmstart warmstart-predictor-lowrank-f16.npz \
-    --router-trace router-trace.bin --moe-trace moe-trace.bin \
-    --rank9 64 --epochs9 6 --out9 best-predictor-lowrank-f16.npz
-
-# warm-start-only re-export (omit both trace flags)
-./rocm_dp4a_trainer_v1.5_gpu --predictor-train --warmstart <npz> --out9 <npz>
-
-# laya queue training mode (weights auto-resident in a VRAM slab when they fit;
-# TRAINER_FORCE_STREAMING=1 exercises the streaming fallback)
-./rocm_dp4a_trainer_v1.5_gpu --weights <safetensors> --rtok <v2> \
-    [--val-rtok <v2>] --out <dir> [--epochs N] [--lr F] [--batch-tokens T]
+./build.sh cpu
+python3 verification/gen_green_workload.py /tmp/rgp-smoke
+./build/rdna2-gguf-posttrainer-cpu \
+    --weights  /tmp/rgp-smoke/tiny.safetensors \
+    --desc     /tmp/rgp-smoke/tiny.desc \
+    --rtok     /tmp/rgp-smoke/train.rtok \
+    --val-rtok /tmp/rgp-smoke/val.rtok \
+    --out      /tmp/rgp-smoke/run \
+    --epochs 1 --batch-tokens 256
 ```
 
-## What v1.5.4 changed vs v1.5.3 (Phase C)
+This trains the decision head of a tiny two-layer model for one epoch. It
+ends with a `[queue] val NLL …` line and exit code 0.
 
-- **Double-buffered streaming fallback (Q5), shipped zero-stream serial:** one
-  `d_stage_slab = 2 * layer_bytes` VRAM slab with `d_slot[l & 1]` views swapped
-  in via a single `mat_for()` branch (Q1 clean boundary — zero kernel call-site
-  changes); host weights packed into one contiguous pinned slab mirroring the
-  resident `a256` offsets, so streaming moves ONE contiguous transfer per layer
-  instead of v1.5.3's seven per-tensor copies. RLIMIT_MEMLOCK pre-check with
-  pageable-slab + 2-slot pinned bounce-ring fallback. No `hipHostRegister`.
-- **Dual-stream prefetch (2 × `hipStreamNonBlocking` + 5 timing-disabled
-  events, fenced prologue/loop per the Q5 skeleton) is OPT-IN via
-  `TRAINER_ASYNC_STREAM=1`** — any `hipStreamCreateWithFlags` in this binary is
-  a ~50%-fatal startup lottery under ROCm 10.1.0 / HIP 7.16.0 (upstream defect:
-  ROCr zeroes an internal object with ALIGNED YMM `vmovdqa` stores on a
-  16-BYTE-aligned heap chunk; forensic details + upstream-report draft in
-  `HANDOFF-v1.5.4-phase-c.md`). The default path allocates nothing new and is
-  8/8 stable. Re-enable async after an AMD fix — kernel call sites will not
-  change (that is the Q1 boundary).
-- **Streaming throughput measured = resident throughput** (22.2 → 21.5 steps/s
-  both modes, 15-batch soak): the packed-slab serial path already hides PCIe
-  behind compute at every BT this trainer uses (Q5 crossover BT* ≈ 350).
-- **`TRAINER_FORCE_STREAMING=1` / `--force-streaming`** force the streaming
-  path for testing (ModernBERT-large fits resident; this is the only way to
-  exercise it). `TRAINER_SYNC_STREAM=1` is a documented no-op (legacy serial
-  IS the default).
-- **Bug fix (pre-existing v1.5.3):** `ENC_TOK` assumed Q8_1 = 36 B/block; the
-  real `block_q8_1` is 40 B (`fp32 d + fp32 s + 8×i32`). Drift
-  0.125×(D+M_ffn) B/token — ModernBERT-large-era inputs survived only via the
-  1 MiB arena-ctor slack; D=256/M=512 inputs overflowed `enc_arena` by
-  512 KiB (`Arena::check` exit 3). Now uses `sizeof(block_q8_1)`.
-- **Throughput line:** the periodic loss print now includes steps/s and
-  cumulative streamed MiB (fires every 10 steps; was 25).
-- **CLI:** new `--force-streaming` (argv twin of the env knob).
+### 2. On a GPU: run the gate suite
 
-## What v1.5.3 changed vs v1.5.2 (Phase B)
+```bash
+./build.sh gpu
+./build/rdna2-gguf-posttrainer examples/model_desc/modernbert-large-q8_0.model_desc
+```
 
-- **Parametric arena budget (Q3):** per-token costs `ENC_TOK`/`HEAD_TOK` computed
-  from model dims + slice tables (was hardcoded 239,616 B/tok); arena allocations
-  consume the same constants. ModernBERT-large: 76,568 + 94,452 = 171,020 B/tok.
-- **BT auto-size (Q3/Q4):** `BT = min(cap, max(floor, round256(raw)))`, auto
-  ceiling 16384, `--batch-tokens-cap` default 32768 (>32768 rejected: grid-y
-  launch limit). Resident-first decision (deferred v1.5.2 gap): stream only when
-  weights + a floor-sized arena cannot fit VRAM.
-- **Head-arena diet Stage 1 (Q3, zero recompute):** 36 → 23 full-D slices
-  (153.6 → 94.5 KB/tok). Strictly-ordered lifetime groups W0/W1/W2/gG as non-owning
-  views; `dqkv` views `f1[0:3]`; out_proj/linear2 residuals fused into
-  `kernel_dense_gemm_forward_fdot2_residual` (attnp/f2 gone); scorer logits share
-  `gsc`. Bit-identical training verified against v1.5.2 (checkpoint md5s).
-- **Grad accumulation (Q4):** `--grad-accum K` accumulates unnormalized loss/grads
-  across K micro-batches and scales once by 1/ΣN_valid at the AdamW step. K=1 is
-  the untouched legacy path. Required fixing two latent overwrite-style grad
-  kernels (`kernel_layernorm_bwd_wb`, `kernel_type_emb_bwd` → `+=`, queue-only)
-  and adding a fail-fast assert for zero-marker sequences (pre-existing host OOB).
-- **Verification:** host-stub synthetic bit-diff (6 checkpoints + export byte-identical
-  vs v1.5.2), 31/31 params exact-2× accumulation probe, suite PARTs 1–9 exit 0 ×2
-  (suite logs identical to v1.5.2 except PART 9 wall-clock latency lines),
-  MERGE-CHECKLIST 7/7, size_t audit green (BT_cap 32768 unlocked). Details:
-  HANDOFF-v1.5.3-phase-b.md.
+This takes several minutes and **must** finish with exit code 0 and the line
+`[Success] All Gate-Checked Audit Items (PARTs 1-9: …) Verified!`. Run it
+after every build and before any training run you care about. It writes
+regenerated artifacts into the current directory (all git-ignored). Without
+an argument the program uses — or, if missing, creates —
+`served_model_runtime.model_desc` in the current directory. Details:
+[docs/verification.md](docs/verification.md).
 
-## What v1.4 changed vs v1.3
+To watch queue mode run on a real GPU, repeat the commands from step 1 with
+`./build/rdna2-gguf-posttrainer` in place of the `-cpu` binary. The log then
+shows `residency: RESIDENT` (weights kept in VRAM). Add `--force-streaming`
+to exercise the streaming path, which logs `residency: STREAMING`.
 
-1. **PART 9 integrated** (Section 9.5): low-rank routing-predictor head
-   `h[2560] -> U -> z[64] -> V -> [512] + exact M[1536,512] multihot skip`,
-   pw50 BCE-with-logits, exact sparse dM, decoupled AdamW, FP16 weight mirrors,
-   trace loaders (`router-trace.bin` / `moe-trace.bin`), uncompressed
-   ZIP+CRC32 `.npz` export, acceptance gates (conf hits/waste >= 2.0x,
-   latency p50 < 0.5 ms).
-2. **Laya-queue trainer fixes** (`run_laya_queue_mode`):
-   - MHA probs cache (`Pcache`) now uses per-(layer, sequence) slots —
-     previously offset 0 was shared, so backward read clobbered probs.
-   - norm2 input is saved before the in-place residual add; backward reads
-     the saved buffer instead of the clobbered layer output.
-   - Gradient double-add fixed: attention branch consumes
-     `dL/dout1 = G + LN2dx(G)` (was plain `G`), and `G` is replaced (not
-     re-added) by `dL/dout1`.
-   - `rl_agent_config.json` export: splice at the key (`pos`), not at `{`;
-     canonical key `choice:6+`.
-3. **npz writer fixed**: real IEEE 802.3 CRC-32 per member — Python
-   `np.load` used to throw `BadZipFile` on trainer-written `.npz` files.
-4. **0-D `.npy` scalars** (e.g. `lr_act.npy`) read back as 1 element, not 0.
-5. **AVX2 toggle fixed**: `RGGUF_HAS_X86_AVX2_SIMD` was defined `1` then
-   redefined `0` (silently disabling the F16C path); now `#ifndef`-guarded.
-6. **OMP spin contention fixed**: `KMP_BLOCKTIME=0` is set before the OpenMP
-   runtime initializes; spinning workers otherwise inflate the microsecond-
-   scale PART 9 validation p50 ~100x and flake the gate.
+### 3. Train on your own data
 
-## Gate status (2025-10-15, v1.4, gfx1030)
+You need three inputs, described in [docs/formats.md](docs/formats.md):
 
-- Full suite PASS, 3 consecutive runs, default env.
-- PART 9 gate: loss 2.15 -> 0.0029, hits@10 10/10, recall@10 1.0,
-  conf hits/waste 48/0, latency p50 ~6.6–7.2 us (gate: < 500 us).
-- Gate-run artifacts (`part9_gate_*`, `crystal_routing_dataset.npz`,
-  `*.rlora` checkpoints, `trained_crystal_head.*`, `bridge_batch_ids.rtok`,
-  `best-predictor-lowrank-f16.npz`) are regenerated by every suite run and
-  are git-ignored — do not commit them.
+- **Base weights** — a `.safetensors` file (F32 or F16) with the frozen
+  encoder, using the tensor names the loader expects.
+- **Model description** — a small text file with the architecture and
+  hyperparameters; start from
+  [examples/model_desc/modernbert-large-q8_0.model_desc](examples/model_desc/modernbert-large-q8_0.model_desc).
+- **Data** — `.rtok` files of tokenized sequences. The layout is in
+  [docs/formats.md](docs/formats.md) and `verification/gen_green_workload.py`
+  contains a minimal writer; this repository does not include a tokenizer.
 
-## Related
+```bash
+./build/rdna2-gguf-posttrainer \
+    --weights  encoder-q8_0.safetensors \
+    --desc     my_model.model_desc \
+    --rtok     train.rtok --val-rtok val.rtok \
+    --out      runs/exp-01 --epochs 4 --lr 6e-4
+```
 
-- hwprune side (predictor consumer, MoE bank cache, split-miss): see
-  `infrastructure/hwprune-spec/strata-migration-kit/author-handoff/` and
-  `infrastructure/hwprune-spec/trainer-handoff/` in the hackathon-agent tree.
+The output directory receives:
+
+- `head-epNN.safetensors` — the trained head after each epoch, with its
+  gradients;
+- `ckpt_eNNN_bNNNNN.safetensors` — rolling checkpoints every
+  `--ckpt-every` batches, keeping the last `--keep-last`; `--resume`
+  restores one;
+- `model.safetensors` — the frozen weights passed through unchanged plus
+  the trained head;
+- `rl_agent_config.json` — a copy of the agent config found next to the
+  weights file with the fitted temperatures inserted (empty if there is
+  none), plus a copy of the `tokenizer` directory if one is there.
+
+`tools/pytorch_safetensors_to_64b_aligned_mmap_rlora_converter.py` extracts
+a model description from a Hugging Face `config.json` and converts `.rlora`
+checkpoints to and from `.safetensors`, `.pt` or `.npz`. Run it with
+`--help`.
+
+## Queue-mode reference
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--weights FILE` | — | frozen base weights, `.safetensors` (required) |
+| `--rtok FILE` | — | training data, `.rtok` version 2 (required) |
+| `--val-rtok FILE` | none | validation data |
+| `--desc FILE` | `served_model_runtime.model_desc` | model description; a bare positional argument works too |
+| `--out DIR` | `native_out` | output directory |
+| `--epochs N` | 6 | training epochs |
+| `--lr F` | 0.0006 | learning rate |
+| `--batch-tokens T` | 4096 | lower bound for the automatically chosen batch size |
+| `--batch-tokens-cap N` | 32768 | upper bound; values above 32768 are rejected |
+| `--grad-accum K` | 1 | micro-batches per optimizer step. With K > 1 the loss gradient keeps full scale until the optimizer step — see *Gradient precision* under known issues |
+| `--ckpt-every N` | 4 | batches between checkpoints |
+| `--keep-last N` | 2 | checkpoints to retain |
+| `--resume FILE` | none | restore a checkpoint and continue |
+| `--force-streaming` | off | keep weights in host memory and stream them layer by layer |
+
+| Environment variable | Effect |
+|---|---|
+| `TRAINER_FORCE_STREAMING=1` | same as `--force-streaming` |
+| `TRAINER_ASYNC_STREAM=1` | opt in to dual-stream prefetch. Crashes at startup on roughly half of all runs under ROCm 10.1 — see [docs/stability-rocm.md](docs/stability-rocm.md) |
+| `TRAINER_SYNC_STREAM=1` | accepted, no effect (single-stream execution is the default) |
+| `TRAINER_ALLOW_ANY_GPU=1` | skip the gfx1030 check |
+| `V14DBG=1` | verbose trace of the encoder, head and backward passes |
+| `HIP_VISIBLE_DEVICES` | standard HIP setting; pin the discrete GPU on machines that also have an iGPU |
+
+The batch size is chosen at startup from free VRAM; the log line
+`[queue] residency: …` reports the decision, the weight size, the memory
+reserved for the desktop and the chosen batch size.
+
+## How it works
+
+The frozen base model is loaded once. If it fits in VRAM beside the
+activation arenas it is kept resident; otherwise it stays in pinned host
+memory and is streamed one layer at a time. Forward and backward passes run
+on custom HIP kernels: quantized GEMMs on dp4a/fdot2, LoRA and dense GEMMs,
+FlashAttention-2-style attention with sliding-window layers and grouped-query
+attention, RoPE, normalization and Gated DeltaNet/MoE blocks. Losses and the
+AdamW step run on the GPU as well.
+
+Only the trainable tensors have gradients and optimizer state, which keeps a
+checkpoint at a few megabytes for the validated model.
+
+Full description: [docs/design.md](docs/design.md) and
+[docs/memory-engine.md](docs/memory-engine.md).
+
+## Repository layout
+
+```
+.
+├── build.sh               builds both targets into build/
+├── src/trainer.cpp        the program (one translation unit)
+├── examples/model_desc/   a ready-made model description
+├── tools/                 converter, ROCm runtime probe
+├── verification/          synthetic workload generators and check procedures
+└── docs/                  design, memory engine, ROCm stability, formats, verification, roadmap
+```
+
+## Documentation
+
+| Document | Contents |
+|---|---|
+| [docs/design.md](docs/design.md) | architecture, kernels, objectives, trainable state |
+| [docs/memory-engine.md](docs/memory-engine.md) | VRAM budget, automatic batch size, arenas, streaming |
+| [docs/stability-rocm.md](docs/stability-rocm.md) | allocation rules learned from driver crashes; the ROCm 10.1 runtime defect and its workaround |
+| [docs/formats.md](docs/formats.md) | model description, weights, `.rtok` data, `.rlora` checkpoints |
+| [docs/verification.md](docs/verification.md) | what the gate suite checks, reference values, the GPU checklist |
+| [docs/predictor-head.md](docs/predictor-head.md) | the low-rank routing-predictor head |
+| [docs/roadmap.md](docs/roadmap.md) | planned work, including native NVFP4/MXFP8 support |
+
+## Limits and known issues
+
+- **One GPU.** Sharing it with a desktop is fine; 1.5 GiB is reserved for
+  the display.
+- **Sequence and batch limits.** Sequences up to 3840 tokens, batches up to
+  32768 tokens.
+- **Very long packed batches can crash.** A stress input of 30 sequences of
+  3500 tokens each crashed queue mode in testing. Real data so far uses
+  sequences of a few hundred tokens.
+- **Gradient precision on batches with many questions.** With the default
+  `--grad-accum 1`, the option-marker gradient is divided by the number of
+  questions in the batch before it enters the FP16 backward kernels, and
+  small values lose precision there. Measured on the host build:
+  negligible up to about 64 questions per batch (gradient-direction cosine
+  ≥ 0.9997), 0.99 at 256 questions, 0.72 at 1024. Sequences of a few
+  hundred tokens give a few dozen questions per batch even at the largest
+  batch size. `--grad-accum 2` avoids the loss but changes numerics
+  relative to earlier releases; making it the default is on the roadmap.
+- **RL and distillation have no real-data command line.** Their gradients
+  are verified and they run end to end in the self-test, but only the
+  option-marker head has a production data path.
+- **Generation is out of scope.** The program trains on token sequences read
+  from files; it does not sample.
+- **Unknown command-line options are ignored silently.** Check spelling; the
+  model description goes in `--desc`.
+- **Smallest synthetic workload is host-only.** `gen_tiny_workload.py`
+  produces NaN scores on a GPU; use `gen_green_workload.py` there.
+- **No full-parameter training, no multi-GPU, no bf16.**
+
+## Status and roadmap
+
+Pre-release. Next: real-data command line for the RL and distillation
+objectives, activation checkpointing for multi-gigabyte models, and native
+NVFP4/MXFP8 weights — see [docs/roadmap.md](docs/roadmap.md).
+
+## License
+
+[MIT](LICENSE). Third-party notices: [THIRD_PARTY.md](THIRD_PARTY.md).

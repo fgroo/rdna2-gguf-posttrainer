@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""GPU-green queue-mode workload generator (from HANDOFF-v1.5-queue-mode-bugs.md
-section 5.1/5.2, the recipe behind impl-da's 3/3 clean GPU smoke runs, NLL 0.672).
+"""GPU-clean queue-mode workload generator: the small synthetic model used for
+smoke tests and soaks on the GPU (val NLL ~0.672 after one epoch).
 
-The bit-diff tiny (verification/gen_tiny_workload.py) is NOT GPU-green (impl-b:
-NaN scores on GPU; see gpu_v152_*.log). This generator produces the robust
-modernbert_tiny family: L=2, D=256, H_q=4, H_kv=2, M=512, V=512, all-LN=1.0,
-weights gauss(0, 0.02).
+The even smaller bit-diff workload (gen_tiny_workload.py) is for the host
+build only; it is known to produce NaN scores on the GPU. This generator
+produces the robust modernbert_tiny family: L=2, D=256, H_q=4, H_kv=2, M=512,
+V=512, norm weights 1.0, other weights gauss(0, 0.02). Standard library only.
 
 Usage: gen_green_workload.py <outdir> [--soak]
   default: 4-seq train + 2-seq val (impl-da's smoke config)
-  --soak : adds train_soak.rtok, 300 short seqs -> >=10 batches at --batch-tokens 256
+  --soak : adds train_soak.rtok, 300 short seqs -> 15 batches with --batch-tokens-cap 256
 """
 import os
 import struct

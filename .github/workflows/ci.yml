@@ -1,0 +1,33 @@
+name: ci
+
+# CPU-only checks: the host build and a queue-mode smoke run. The GPU gate
+# suite needs an RDNA2 GPU and is run locally (docs/verification.md).
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+jobs:
+  host-build-and-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build host target
+        run: ./build.sh cpu
+
+      - name: Python syntax check
+        run: python3 -m py_compile verification/*.py tools/*.py
+
+      - name: Queue-mode smoke on the host build
+        run: |
+          python3 verification/gen_green_workload.py "$RUNNER_TEMP/smoke"
+          ./build/rdna2-gguf-posttrainer-cpu \
+            --weights   "$RUNNER_TEMP/smoke/tiny.safetensors" \
+            --desc      "$RUNNER_TEMP/smoke/tiny.desc" \
+            --rtok      "$RUNNER_TEMP/smoke/train.rtok" \
+            --val-rtok  "$RUNNER_TEMP/smoke/val.rtok" \
+            --out       "$RUNNER_TEMP/smoke/run" \
+            --epochs 1 --batch-tokens 256
