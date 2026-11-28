@@ -5,10 +5,10 @@
 # artifacts written into the current directory by the self-test (regenerated on every run)
 part9_gate_*
 best-predictor-lowrank-f16.npz
-crystal_routing_dataset.npz
+classifier_routing_dataset.npz
 gate7_step_*.rlora
 trainer_ckpt_step_*.rlora
-trained_crystal_head.*
+trained_classifier_head.*
 bridge_batch_ids.rtok
 native_out/
 

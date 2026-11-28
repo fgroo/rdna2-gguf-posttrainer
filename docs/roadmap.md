@@ -25,9 +25,9 @@ explicitly says so.
    inputs and recomputing inside the backward pass is what would let
    multi-gigabyte models keep a useful batch size
    ([memory-engine.md](memory-engine.md)).
-5. **Usability.** Unknown command-line options should be rejected with a
-   usage message instead of ignored. Neutral names in program output. Zero
-   compiler warnings and one formatting style.
+5. **Formatting style.** Zero compiler warnings and neutral names are done;
+   one clang-format style for the whole tree is still open. (The strict
+   command line shipped with the split.)
 6. **Dual-stream prefetch by default**, once the ROCm runtime defect is
    fixed ([stability-rocm.md](stability-rocm.md)).
 7. **A real model of several billion parameters as a gate**, to exercise

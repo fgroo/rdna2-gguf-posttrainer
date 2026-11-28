@@ -317,7 +317,7 @@ inline int run_gate_suite(TrainerCLIOptions cli) {
 
     // ------------------------------------------------------------------------
     // PART 3: Description-Driven (A1) & Mixed Q8_0/Q4_0 (A4) End-to-End
-    //         Multi-Layer LoRA + PLE + Crystal `pw50` BCE + MOPD + GRPO Loop
+    //         Multi-Layer LoRA + PLE + Classifier `pw50` BCE + MOPD + GRPO Loop
     //         + 28-Layer x 1024-Dim Operator Profile Convergence Gate
     // ------------------------------------------------------------------------
     const char* desc_path = cli.desc_path.c_str();
@@ -822,8 +822,8 @@ inline int run_gate_suite(TrainerCLIOptions cli) {
             { "L0.lora_q_B",     0, uint64_t(D_mod),  uint64_t(R_lora), lora_layers[0].q_B.data,    lora_layers[0].q_B.bytes() }
         };
 
-        const char* rlora_export_path = "trained_crystal_head.rlora";
-        const char* st_export_path    = "trained_crystal_head.safetensors";
+        const char* rlora_export_path = "trained_classifier_head.rlora";
+        const char* st_export_path    = "trained_classifier_head.safetensors";
         bool rlora_w_ok = dump_trained_weights_to_mmap_file(rlora_export_path, export_slices);
         bool st_w_ok    = dump_trained_weights_to_safetensors_file(st_export_path, export_slices);
 
@@ -869,7 +869,7 @@ inline int run_gate_suite(TrainerCLIOptions cli) {
     // ------------------------------------------------------------------------
     {
         std::stringstream mb_ss(
-            "model_name = modernbert_large_crystal_classifier\n"
+            "model_name = modernbert_large_classifier\n"
             "architecture_family = modernbert_encoder\n"
             "num_layers = 28\n"
             "d_model = 128\n"
@@ -1135,11 +1135,11 @@ inline int run_gate_suite(TrainerCLIOptions cli) {
     }
 
     // ------------------------------------------------------------------------
-    // PART 6: Gate 2 of 2 — Crystal-Head Reproduction on Routing Dataset (.npz)
+    // PART 6: Gate 2 of 2 — Classifier-Head Reproduction on Routing Dataset (.npz)
     //         + B2/B3 Real Checkpoint (`BF16`) & Three-Arm Skew (`FP32`/`Q8_0`/`Q4_0`)
     // ------------------------------------------------------------------------
     {
-        std::cout << "\n--- [6] Gate 2 of 2: Crystal-Head `.npz` Routing Reproduction & 3-Arm Skew (B2/B3) ---\n";
+        std::cout << "\n--- [6] Gate 2 of 2: Classifier-Head `.npz` Routing Reproduction & 3-Arm Skew (B2/B3) ---\n";
 
         // 6A. Create/Load `.npz` Routing Dataset (pre-captured hidden states + sparse expert_ids)
         const int N_rt = 128, D_rt = 64, C_rt = 4;
@@ -1164,7 +1164,7 @@ inline int run_gate_suite(TrainerCLIOptions cli) {
             }
         }
 
-        const char* npz_path = "crystal_routing_dataset.npz";
+        const char* npz_path = "classifier_routing_dataset.npz";
         std::vector<TensorExportSlice> npz_slices = {
             { "hidden_states", 0, uint64_t(N_rt), uint64_t(D_rt), rt_hidden.data(),  uint64_t(rt_hidden.size()  * sizeof(float)) },
             { "expert_ids",    0, uint64_t(N_rt), uint64_t(C_rt), rt_targets.data(), uint64_t(rt_targets.size() * sizeof(float)) }
@@ -1184,7 +1184,7 @@ inline int run_gate_suite(TrainerCLIOptions cli) {
             std::memcpy(d_X.data, arr_X->data_fp32.data(), N_rt * D_rt * sizeof(float));
             std::memcpy(d_Y.data, arr_Y->data_fp32.data(), N_rt * C_rt * sizeof(float));
 
-            auto train_crystal_head_arm = [&](float pos_weight_val, float& out_init_loss, float& out_final_loss, float& out_recall) {
+            auto train_classifier_head_arm = [&](float pos_weight_val, float& out_init_loss, float& out_final_loss, float& out_recall) {
                 DeviceBuffer<float> w_c(C_rt * D_rt), gw_c(C_rt * D_rt), mw_c(C_rt * D_rt), vw_c(C_rt * D_rt);
                 DeviceBuffer<float> b_c(C_rt), gb_c(C_rt), mb_c(C_rt), vb_c(C_rt), pw_buf(C_rt);
                 DeviceBuffer<float> logits_c(N_rt * C_rt), dlogits_c(N_rt * C_rt), losses_c(N_rt * C_rt);
@@ -1225,13 +1225,13 @@ for (int st = 1; st <= 80; ++st) {
             };
 
             float pw1_init = 0.0f, pw1_final = 0.0f;
-            train_crystal_head_arm(1.0f,  pw1_init,       pw1_final,       pw1_pos_recall);
-            train_crystal_head_arm(50.0f, pw50_loss_init, pw50_loss_final, pw50_pos_recall);
+            train_classifier_head_arm(1.0f,  pw1_init,       pw1_final,       pw1_pos_recall);
+            train_classifier_head_arm(50.0f, pw50_loss_init, pw50_loss_final, pw50_pos_recall);
         } else {
             all_audit_gates_passed = false;
         }
 
-        std::cout << "  * `.npz` Routing Dataset Crystal-Head `pw50` Loss: " << pw50_loss_init
+        std::cout << "  * `.npz` Routing Dataset Classifier-Head `pw50` Loss: " << pw50_loss_init
                   << " -> " << pw50_loss_final
                   << " | Pos Recall (`pw50`: " << pw50_pos_recall
                   << " vs `pw1`: " << pw1_pos_recall << ")\n";
@@ -1460,40 +1460,40 @@ if (!(pw50_loss_final < pw50_loss_init && pw50_pos_recall >= 0.95f && pw1_pos_re
     }
 
     // ------------------------------------------------------------------------
-    // PART 8: Laya (`convaiinnovations/laya`) `[MASK]` Option-Marker Scorer,
+    // PART 8: `[MASK]` Option-Marker Scorer,
     //         Variable-K (2..5) Option Cross-Entropy, Argmax Accuracy &
     //         End-of-Training Temperature Calibration Gate
     // ------------------------------------------------------------------------
     {
-        std::cout << "\n--- [8] Laya `[MASK]` Option-Marker Head, Variable-K (2..5) CE & Calibration Gate ---\n";
+        std::cout << "\n--- [8] `[MASK]` Option-Marker Head, Variable-K (2..5) CE & Calibration Gate ---\n";
         constexpr int kMaskTokenId = 50284; // ModernBERT [MASK] token ID
-        constexpr int B_laya = 4;           // 4 questions in one ragged batch with K = {2, 3, 4, 5} options!
-        constexpr int D_laya = 32;
+        constexpr int B_marker = 4;           // 4 questions in one ragged batch with K = {2, 3, 4, 5} options!
+        constexpr int D_marker = 32;
 
         // Build 4 ragged token sequences containing K_0=2, K_1=3, K_2=4, K_3=5 `[MASK]` markers (M_tot = 14)
         // Layout per sequence: [CLS] qtype [SEP] [MASK] opt_0 [MASK] opt_1 ... [SEP] state_0 state_1 [SEP]
-        std::vector<int> laya_cu_seqlens = { 0, 10, 18, 28, 40 }; // T_laya = 40 tokens total
-        const int T_laya = laya_cu_seqlens.back();
-        std::vector<int> laya_token_ids(T_laya, 101);
+        std::vector<int> marker_cu_seqlens = { 0, 10, 18, 28, 40 }; // T_marker = 40 tokens total
+        const int T_marker = marker_cu_seqlens.back();
+        std::vector<int> marker_token_ids(T_marker, 101);
         // Question 0 (noul, K=2): markers at token positions 2, 5
-        laya_token_ids[2]  = kMaskTokenId; laya_token_ids[5]  = kMaskTokenId;
+        marker_token_ids[2]  = kMaskTokenId; marker_token_ids[5]  = kMaskTokenId;
         // Question 1 (choice, K=3): markers at token positions 11, 13, 15
-        laya_token_ids[11] = kMaskTokenId; laya_token_ids[13] = kMaskTokenId; laya_token_ids[15] = kMaskTokenId;
+        marker_token_ids[11] = kMaskTokenId; marker_token_ids[13] = kMaskTokenId; marker_token_ids[15] = kMaskTokenId;
         // Question 2 (score, K=4): markers at token positions 19, 21, 23, 25
-        laya_token_ids[19] = kMaskTokenId; laya_token_ids[21] = kMaskTokenId;
-        laya_token_ids[23] = kMaskTokenId; laya_token_ids[25] = kMaskTokenId;
+        marker_token_ids[19] = kMaskTokenId; marker_token_ids[21] = kMaskTokenId;
+        marker_token_ids[23] = kMaskTokenId; marker_token_ids[25] = kMaskTokenId;
         // Question 3 (choice, K=5): markers at token positions 29, 31, 33, 35, 37
-        laya_token_ids[29] = kMaskTokenId; laya_token_ids[31] = kMaskTokenId;
-        laya_token_ids[33] = kMaskTokenId; laya_token_ids[35] = kMaskTokenId; laya_token_ids[37] = kMaskTokenId;
+        marker_token_ids[29] = kMaskTokenId; marker_token_ids[31] = kMaskTokenId;
+        marker_token_ids[33] = kMaskTokenId; marker_token_ids[35] = kMaskTokenId; marker_token_ids[37] = kMaskTokenId;
 
         std::vector<int> gold_options = { 1, 2, 0, 3 }; // Gold option index y_b in [0, K_b)
-        std::vector<int> qtypes       = { LAYA_QTYPE_NOUL, LAYA_QTYPE_CHOICE, LAYA_QTYPE_SCORE, LAYA_QTYPE_CHOICE };
+        std::vector<int> qtypes       = { QTYPE_NOUL, QTYPE_CHOICE, QTYPE_SCORE, QTYPE_CHOICE };
 
         // 1. Scan token IDs for `[MASK]` markers (no new data format needed!)
-        LayaMarkerBatchIndex m_idx;
-        bool scan_ok = scan_token_ids_for_laya_markers(
-            laya_token_ids.data(), laya_cu_seqlens.data(),
-            gold_options.data(), qtypes.data(), B_laya, kMaskTokenId, m_idx
+        MarkerBatchIndex m_idx;
+        bool scan_ok = scan_token_ids_for_option_markers(
+            marker_token_ids.data(), marker_cu_seqlens.data(),
+            gold_options.data(), qtypes.data(), B_marker, kMaskTokenId, m_idx
         );
         const int M_tot = m_idx.total_markers; // Expected: 2 + 3 + 4 + 5 = 14 markers
 
@@ -1504,49 +1504,49 @@ if (!(pw50_loss_final < pw50_loss_init && pw50_pos_recall >= 0.95f && pw1_pos_re
                   M_tot * sizeof(int), hipMemcpyHostToDevice);   // P0 fix: was host memcpy
 
         // Construct hidden states where each marker's representation encodes its option features
-        DeviceBuffer<float> x_norm_laya(T_laya * D_laya), grad_x_norm_laya(T_laya * D_laya);
-        DeviceBuffer<float> qtype_emb(3 * D_laya), grad_qtype_emb(3 * D_laya), m_qt(3 * D_laya), v_qt(3 * D_laya);
-        DeviceBuffer<float> w_opt(D_laya), grad_w_opt(D_laya), m_wo(D_laya), v_wo(D_laya);
+        DeviceBuffer<float> x_norm_marker(T_marker * D_marker), grad_x_norm_marker(T_marker * D_marker);
+        DeviceBuffer<float> qtype_emb(3 * D_marker), grad_qtype_emb(3 * D_marker), m_qt(3 * D_marker), v_qt(3 * D_marker);
+        DeviceBuffer<float> w_opt(D_marker), grad_w_opt(D_marker), m_wo(D_marker), v_wo(D_marker);
         DeviceBuffer<float> b_opt(1),      grad_b_opt(1),      m_bo(1),      v_bo(1);
-        DeviceBuffer<float> H_markers(M_tot * D_laya), grad_H_markers(M_tot * D_laya);
+        DeviceBuffer<float> H_markers(M_tot * D_marker), grad_H_markers(M_tot * D_marker);
         DeviceBuffer<float> opt_scores(M_tot), opt_probs(M_tot), grad_scores(M_tot);
 
-        for (int i = 0; i < T_laya * D_laya; ++i) x_norm_laya[i] = 0.25f * std::sin(0.17f * float(i + 1));
-        for (int b = 0; b < B_laya; ++b) {
+        for (int i = 0; i < T_marker * D_marker; ++i) x_norm_marker[i] = 0.25f * std::sin(0.17f * float(i + 1));
+        for (int b = 0; b < B_marker; ++b) {
             int m_gold = m_idx.opt_cu_seqlens[b] + gold_options[b];
             int t_gold = m_idx.marker_token_pos[m_gold];
-            for (int d = 0; d < D_laya; ++d) {
+            for (int d = 0; d < D_marker; ++d) {
                 // Distinct direction for each gold option so the option scorer learns to rank it #1
-                x_norm_laya[t_gold * D_laya + d] += 0.65f * std::cos(0.23f * float(d + 1));
+                x_norm_marker[t_gold * D_marker + d] += 0.65f * std::cos(0.23f * float(d + 1));
             }
         }
-        for (int d = 0; d < D_laya; ++d) w_opt[d] = -0.15f * std::cos(0.23f * float(d + 1)); // Start inverted (0% acc)
-        for (int i = 0; i < 3 * D_laya; ++i) qtype_emb[i] = 0.02f * std::sin(0.13f * float(i + 1));
+        for (int d = 0; d < D_marker; ++d) w_opt[d] = -0.15f * std::cos(0.23f * float(d + 1)); // Start inverted (0% acc)
+        for (int i = 0; i < 3 * D_marker; ++i) qtype_emb[i] = 0.02f * std::sin(0.13f * float(i + 1));
 
         // 2. Central Finite-Difference Verification of Gather -> Option Scorer -> Variable-K Option CE -> Scatter
         zero_device_buffer_in_stream(grad_w_opt);
         zero_device_buffer_in_stream(grad_b_opt);
-        zero_device_buffer_in_stream(grad_x_norm_laya);
+        zero_device_buffer_in_stream(grad_x_norm_marker);
         zero_device_buffer_in_stream(grad_qtype_emb);
 
-        HIP_LAUNCH(kernel_laya_gather_marker_hidden, dim3(div_ceil(M_tot * D_laya, 64)), dim3(64),
-                   x_norm_laya.data, d_marker_pos.data, d_marker_qtype.data, qtype_emb.data,
-                   H_markers.data, M_tot, D_laya);
+        HIP_LAUNCH(kernel_marker_gather_hidden, dim3(div_ceil(M_tot * D_marker, 64)), dim3(64),
+                   x_norm_marker.data, d_marker_pos.data, d_marker_qtype.data, qtype_emb.data,
+                   H_markers.data, M_tot, D_marker);
         HIP_LAUNCH(kernel_dense_gemm_forward_fdot2, dim3(1, M_tot), dim3(32, 1),
-                   H_markers.data, w_opt.data, b_opt.data, opt_scores.data, M_tot, D_laya, 1);
+                   H_markers.data, w_opt.data, b_opt.data, opt_scores.data, M_tot, D_marker, 1);
         hipDeviceSynchronize();
 
-        LayaStepMetrics step0_m = compute_laya_variable_k_option_ce_and_backward(
+        OptionCEMetrics step0_m = compute_variable_k_option_ce_and_backward(
             opt_scores.data, m_idx.opt_cu_seqlens.data(), m_idx.gold_option_idx.data(),
-            opt_probs.data, grad_scores.data, B_laya, nullptr
+            opt_probs.data, grad_scores.data, B_marker, nullptr
         );
-        HIP_LAUNCH(kernel_dense_gemm_backward_dx_fdot2, dim3(div_ceil(D_laya, 32), M_tot), dim3(32, 1),
-                   grad_scores.data, w_opt.data, grad_H_markers.data, M_tot, D_laya, 1);
-        HIP_LAUNCH(kernel_dense_gemm_backward_dw_db_fdot2, dim3(div_ceil(D_laya, 64)), dim3(64),
-                   H_markers.data, grad_scores.data, grad_w_opt.data, grad_b_opt.data, M_tot, D_laya, 1);
-        HIP_LAUNCH(kernel_laya_scatter_marker_gradients, dim3(div_ceil(D_laya, 64)), dim3(64),
+        HIP_LAUNCH(kernel_dense_gemm_backward_dx_fdot2, dim3(div_ceil(D_marker, 32), M_tot), dim3(32, 1),
+                   grad_scores.data, w_opt.data, grad_H_markers.data, M_tot, D_marker, 1);
+        HIP_LAUNCH(kernel_dense_gemm_backward_dw_db_fdot2, dim3(div_ceil(D_marker, 64)), dim3(64),
+                   H_markers.data, grad_scores.data, grad_w_opt.data, grad_b_opt.data, M_tot, D_marker, 1);
+        HIP_LAUNCH(kernel_marker_scatter_gradients, dim3(div_ceil(D_marker, 64)), dim3(64),
                    grad_H_markers.data, d_marker_pos.data, d_marker_qtype.data,
-                   grad_x_norm_laya.data, grad_qtype_emb.data, M_tot, D_laya);
+                   grad_x_norm_marker.data, grad_qtype_emb.data, M_tot, D_marker);
         hipDeviceSynchronize();
 
         // 2b. (AMENDED GATE) CPU reference scatter (float order) on the SAME
@@ -1554,107 +1554,107 @@ if (!(pw50_loss_final < pw50_loss_init && pw50_pos_recall >= 0.95f && pw1_pos_re
         //     fp16 epsilon scale against this reference. The GPU-vs-CPU
         //     deviation is recorded as INFORMATIONAL, not a gate.
         const int M_l = m_idx.total_markers;
-        std::vector<float> ref_x_norm(T_laya * D_laya, 0.0f);
-        std::vector<float> ref_qte(3 * D_laya, 0.0f);
-        std::vector<float> ref_H((size_t)M_tot * D_laya, 0.0f);
+        std::vector<float> ref_x_norm(T_marker * D_marker, 0.0f);
+        std::vector<float> ref_qte(3 * D_marker, 0.0f);
+        std::vector<float> ref_H((size_t)M_tot * D_marker, 0.0f);
         std::vector<float> ref_scores(M_l, 0.0f);
         for (int m = 0; m < M_tot; ++m) {
             int t_m = m_idx.marker_token_pos[m];
             int qt  = m_idx.marker_qtype[m];
-            for (int d = 0; d < D_laya; ++d)
-                ref_H[(size_t)m * D_laya + d] = x_norm_laya[(size_t)t_m * D_laya + d]
-                                              + qtype_emb[(size_t)qt * D_laya + d];
+            for (int d = 0; d < D_marker; ++d)
+                ref_H[(size_t)m * D_marker + d] = x_norm_marker[(size_t)t_m * D_marker + d]
+                                              + qtype_emb[(size_t)qt * D_marker + d];
             float s = 0.0f;
-            for (int d = 0; d < D_laya; ++d) s += ref_H[(size_t)m * D_laya + d] * w_opt[d];
+            for (int d = 0; d < D_marker; ++d) s += ref_H[(size_t)m * D_marker + d] * w_opt[d];
             ref_scores[m] = s + b_opt[0];
         }
         std::vector<float> ref_probs(M_l), ref_grads(M_l);
-        compute_laya_variable_k_option_ce_and_backward(
+        compute_variable_k_option_ce_and_backward(
             ref_scores.data(), m_idx.opt_cu_seqlens.data(),
             m_idx.gold_option_idx.data(), ref_probs.data(), ref_grads.data(),
-            B_laya, nullptr);
+            B_marker, nullptr);
         for (int m = 0; m < M_tot; ++m) {
             int t_m = m_idx.marker_token_pos[m];
             int qt  = m_idx.marker_qtype[m];
-            for (int d = 0; d < D_laya; ++d) {
+            for (int d = 0; d < D_marker; ++d) {
                 float gh = ref_grads[m] * w_opt[d];
-                ref_x_norm[(size_t)t_m * D_laya + d] += gh;
-                ref_qte[(size_t)qt * D_laya + d]     += gh;
+                ref_x_norm[(size_t)t_m * D_marker + d] += gh;
+                ref_qte[(size_t)qt * D_marker + d]     += gh;
             }
         }
         double dev_x = 0.0, dev_q = 0.0;
         // cross-device comparison (INFORMATIONAL): GPU vs CPU reference
         for (size_t e = 0; e < ref_x_norm.size(); ++e)
-            dev_x = std::max(dev_x, (double)std::fabs(grad_x_norm_laya[e] - ref_x_norm[e]));
+            dev_x = std::max(dev_x, (double)std::fabs(grad_x_norm_marker[e] - ref_x_norm[e]));
         for (size_t e = 0; e < ref_qte.size(); ++e)
             dev_q = std::max(dev_q, (double)std::fabs(grad_qtype_emb[e] - ref_qte[e]));
         std::cout << "  * cross-device GPU-vs-CPU scatter deviation (INFORMATIONAL): x "
                   << dev_x << " | qtype " << dev_q << "\n";
 
         int t_first_marker = m_idx.marker_token_pos[0]; // Token index 2
-        float analytic_dx_marker0 = grad_x_norm_laya[t_first_marker * D_laya + 0];
-        float non_marker_grad_norm = l2_norm(grad_x_norm_laya.data + 0 * D_laya, D_laya); // Token 0 is [CLS], not [MASK]!
+        float analytic_dx_marker0 = grad_x_norm_marker[t_first_marker * D_marker + 0];
+        float non_marker_grad_norm = l2_norm(grad_x_norm_marker.data + 0 * D_marker, D_marker); // Token 0 is [CLS], not [MASK]!
 
         const float eps_fd = 1e-2f; // fp16 noise floor for the GPU fdot2 path
-        float orig_x = x_norm_laya[t_first_marker * D_laya + 0];
-        x_norm_laya[t_first_marker * D_laya + 0] = orig_x + eps_fd;
-        HIP_LAUNCH(kernel_laya_gather_marker_hidden, dim3(div_ceil(M_tot * D_laya, 64)), dim3(64),
-                   x_norm_laya.data, d_marker_pos.data, d_marker_qtype.data, qtype_emb.data,
-                   H_markers.data, M_tot, D_laya);
+        float orig_x = x_norm_marker[t_first_marker * D_marker + 0];
+        x_norm_marker[t_first_marker * D_marker + 0] = orig_x + eps_fd;
+        HIP_LAUNCH(kernel_marker_gather_hidden, dim3(div_ceil(M_tot * D_marker, 64)), dim3(64),
+                   x_norm_marker.data, d_marker_pos.data, d_marker_qtype.data, qtype_emb.data,
+                   H_markers.data, M_tot, D_marker);
         HIP_LAUNCH(kernel_dense_gemm_forward_fdot2, dim3(1, M_tot), dim3(32, 1),
-                   H_markers.data, w_opt.data, b_opt.data, opt_scores.data, M_tot, D_laya, 1);
+                   H_markers.data, w_opt.data, b_opt.data, opt_scores.data, M_tot, D_marker, 1);
         hipDeviceSynchronize();
-        float loss_p = compute_laya_variable_k_option_ce_and_backward(
+        float loss_p = compute_variable_k_option_ce_and_backward(
             opt_scores.data, m_idx.opt_cu_seqlens.data(), m_idx.gold_option_idx.data(),
-            opt_probs.data, nullptr, B_laya, nullptr
+            opt_probs.data, nullptr, B_marker, nullptr
         ).loss;
 
-        x_norm_laya[t_first_marker * D_laya + 0] = orig_x - eps_fd;
-        HIP_LAUNCH(kernel_laya_gather_marker_hidden, dim3(div_ceil(M_tot * D_laya, 64)), dim3(64),
-                   x_norm_laya.data, d_marker_pos.data, d_marker_qtype.data, qtype_emb.data,
-                   H_markers.data, M_tot, D_laya);
+        x_norm_marker[t_first_marker * D_marker + 0] = orig_x - eps_fd;
+        HIP_LAUNCH(kernel_marker_gather_hidden, dim3(div_ceil(M_tot * D_marker, 64)), dim3(64),
+                   x_norm_marker.data, d_marker_pos.data, d_marker_qtype.data, qtype_emb.data,
+                   H_markers.data, M_tot, D_marker);
         HIP_LAUNCH(kernel_dense_gemm_forward_fdot2, dim3(1, M_tot), dim3(32, 1),
-                   H_markers.data, w_opt.data, b_opt.data, opt_scores.data, M_tot, D_laya, 1);
+                   H_markers.data, w_opt.data, b_opt.data, opt_scores.data, M_tot, D_marker, 1);
         hipDeviceSynchronize();
-        float loss_m = compute_laya_variable_k_option_ce_and_backward(
+        float loss_m = compute_variable_k_option_ce_and_backward(
             opt_scores.data, m_idx.opt_cu_seqlens.data(), m_idx.gold_option_idx.data(),
-            opt_probs.data, nullptr, B_laya, nullptr
+            opt_probs.data, nullptr, B_marker, nullptr
         ).loss;
-        x_norm_laya[t_first_marker * D_laya + 0] = orig_x;
+        x_norm_marker[t_first_marker * D_marker + 0] = orig_x;
         float fd_dx_marker0 = (loss_p - loss_m) / (2.0f * eps_fd);
 
-        // 3. Train the Laya Option-Marker Scorer for 20 steps & verify Argmax Accuracy reaches 100% (4/4)
-        LayaStepMetrics final_m{};
+        // 3. Train the Option-Marker Scorer for 20 steps & verify Argmax Accuracy reaches 100% (4/4)
+        OptionCEMetrics final_m{};
         for (int st = 1; st <= 20; ++st) {
             zero_device_buffer_in_stream(grad_w_opt);
             zero_device_buffer_in_stream(grad_b_opt);
             zero_device_buffer_in_stream(grad_qtype_emb);
 
-            HIP_LAUNCH(kernel_laya_gather_marker_hidden, dim3(div_ceil(M_tot * D_laya, 64)), dim3(64),
-                       x_norm_laya.data, d_marker_pos.data, d_marker_qtype.data, qtype_emb.data,
-                       H_markers.data, M_tot, D_laya);
+            HIP_LAUNCH(kernel_marker_gather_hidden, dim3(div_ceil(M_tot * D_marker, 64)), dim3(64),
+                       x_norm_marker.data, d_marker_pos.data, d_marker_qtype.data, qtype_emb.data,
+                       H_markers.data, M_tot, D_marker);
             HIP_LAUNCH(kernel_dense_gemm_forward_fdot2, dim3(1, M_tot), dim3(32, 1),
-                       H_markers.data, w_opt.data, b_opt.data, opt_scores.data, M_tot, D_laya, 1);
+                       H_markers.data, w_opt.data, b_opt.data, opt_scores.data, M_tot, D_marker, 1);
             hipDeviceSynchronize();
 
-            final_m = compute_laya_variable_k_option_ce_and_backward(
+            final_m = compute_variable_k_option_ce_and_backward(
                 opt_scores.data, m_idx.opt_cu_seqlens.data(), m_idx.gold_option_idx.data(),
-                opt_probs.data, grad_scores.data, B_laya, nullptr
+                opt_probs.data, grad_scores.data, B_marker, nullptr
             );
-            HIP_LAUNCH(kernel_dense_gemm_backward_dx_fdot2, dim3(div_ceil(D_laya, 32), M_tot), dim3(32, 1),
-                       grad_scores.data, w_opt.data, grad_H_markers.data, M_tot, D_laya, 1);
-            HIP_LAUNCH(kernel_dense_gemm_backward_dw_db_fdot2, dim3(div_ceil(D_laya, 64)), dim3(64),
-                       H_markers.data, grad_scores.data, grad_w_opt.data, grad_b_opt.data, M_tot, D_laya, 1);
-            HIP_LAUNCH(kernel_laya_scatter_marker_gradients, dim3(div_ceil(D_laya, 64)), dim3(64),
+            HIP_LAUNCH(kernel_dense_gemm_backward_dx_fdot2, dim3(div_ceil(D_marker, 32), M_tot), dim3(32, 1),
+                       grad_scores.data, w_opt.data, grad_H_markers.data, M_tot, D_marker, 1);
+            HIP_LAUNCH(kernel_dense_gemm_backward_dw_db_fdot2, dim3(div_ceil(D_marker, 64)), dim3(64),
+                       H_markers.data, grad_scores.data, grad_w_opt.data, grad_b_opt.data, M_tot, D_marker, 1);
+            HIP_LAUNCH(kernel_marker_scatter_gradients, dim3(div_ceil(D_marker, 64)), dim3(64),
                        grad_H_markers.data, d_marker_pos.data, d_marker_qtype.data,
-                       grad_x_norm_laya.data, grad_qtype_emb.data, M_tot, D_laya);
+                       grad_x_norm_marker.data, grad_qtype_emb.data, M_tot, D_marker);
 
             launch_adamw_step_fp32(w_opt.data, grad_w_opt.data, m_wo.data, v_wo.data,
-                                   D_laya, 0.05f, 0.9f, 0.999f, 1e-8f, 0.01f, st, 1.0f);
+                                   D_marker, 0.05f, 0.9f, 0.999f, 1e-8f, 0.01f, st, 1.0f);
             launch_adamw_step_fp32(b_opt.data, grad_b_opt.data, m_bo.data, v_bo.data,
                                    1, 0.05f, 0.9f, 0.999f, 1e-8f, 0.0f, st, 1.0f);
             launch_adamw_step_fp32(qtype_emb.data, grad_qtype_emb.data, m_qt.data, v_qt.data,
-                                   3 * D_laya, 0.05f, 0.9f, 0.999f, 1e-8f, 0.0f, st, 1.0f);
+                                   3 * D_marker, 0.05f, 0.9f, 0.999f, 1e-8f, 0.0f, st, 1.0f);
             hipDeviceSynchronize();
         }
 
@@ -1662,12 +1662,12 @@ if (!(pw50_loss_final < pw50_loss_init && pw50_pos_recall >= 0.95f && pw1_pos_re
         const int B_cal = 40;
         std::vector<int>   cal_cu_opts(B_cal + 1, 0);
         std::vector<int>   cal_gold(B_cal, 0);
-        std::vector<int>   cal_qtypes(B_cal, LAYA_QTYPE_CHOICE);
+        std::vector<int>   cal_qtypes(B_cal, QTYPE_CHOICE);
         std::vector<float> cal_scores;
         for (int b = 0; b < B_cal; ++b) {
             int K_b = 2 + (b % 4); // Variable K in {2, 3, 4, 5}
             cal_cu_opts[b + 1] = cal_cu_opts[b] + K_b;
-            cal_qtypes[b]      = (K_b == 2) ? LAYA_QTYPE_NOUL : ((b & 1) ? LAYA_QTYPE_CHOICE : LAYA_QTYPE_SCORE);
+            cal_qtypes[b]      = (K_b == 2) ? QTYPE_NOUL : ((b & 1) ? QTYPE_CHOICE : QTYPE_SCORE);
             for (int k = 0; k < K_b; ++k) {
                 // Over-confident uncalibrated logits (scale ~3.2x too sharp; ~65% accuracy at ~94% confidence)
                 float s = (k == 0) ? 2.8f : (0.4f * std::sin(0.37f * float(b * 7 + k)));
@@ -1677,46 +1677,46 @@ if (!(pw50_loss_final < pw50_loss_init && pw50_pos_recall >= 0.95f && pw1_pos_re
             cal_gold[b] = ((b % 20) < 13) ? 0 : 1;
         }
 
-        LayaTemperatureTable id_table{}; // Uncalibrated T = 1.0
+        TemperatureCalibration id_table{}; // Uncalibrated T = 1.0
         float nll_before = 0.0f, nll_after = 0.0f;
-        float ece_before = compute_laya_expected_calibration_error(
+        float ece_before = compute_expected_calibration_error(
             cal_scores.data(), cal_cu_opts.data(), cal_gold.data(), cal_qtypes.data(),
             B_cal, id_table, false, 10, &nll_before
         );
 
-        LayaTemperatureTable fitted_table{};
-        fit_laya_temperature_table(
+        TemperatureCalibration fitted_table{};
+        fit_temperature_calibration(
             cal_scores.data(), cal_cu_opts.data(), cal_gold.data(), cal_qtypes.data(),
             B_cal, fitted_table
         );
-        float ece_after = compute_laya_expected_calibration_error(
+        float ece_after = compute_expected_calibration_error(
             cal_scores.data(), cal_cu_opts.data(), cal_gold.data(), cal_qtypes.data(),
             B_cal, fitted_table, true, 10, &nll_after
         );
 
         std::cout << "  * Marker Scan (`[MASK]=50284`)   : Found " << M_tot
-                  << " markers across B=" << B_laya << " questions (K = 2, 3, 4, 5)\n";
+                  << " markers across B=" << B_marker << " questions (K = 2, 3, 4, 5)\n";
         std::cout << "  * Marker Scatter dX[t_m] FD Gate : Analytic=" << analytic_dx_marker0
                   << " vs FD=" << fd_dx_marker0
                   << " | Non-Marker Leak=" << non_marker_grad_norm << "\n";
         std::cout << "  * Option CE Training (20 steps)  : Loss " << step0_m.loss << " -> " << final_m.loss
                   << " | Argmax Acc: " << (step0_m.argmax_accuracy * 100.0f) << "% -> "
-                  << (final_m.argmax_accuracy * 100.0f) << "% (" << final_m.correct_count << "/" << B_laya << ")\n";
+                  << (final_m.argmax_accuracy * 100.0f) << "% (" << final_m.correct_count << "/" << B_marker << ")\n";
         std::cout << "  * End-of-Training Calibration    : Global T=" << fitted_table.global_temp
-                  << " (choice:3-5 T=" << fitted_table.bucket_temps[LAYA_BUCKET_CHOICE_3_5]
-                  << ", noul:2 T=" << fitted_table.bucket_temps[LAYA_BUCKET_NOUL_2] << ")\n";
+                  << " (choice:3-5 T=" << fitted_table.bucket_temps[BUCKET_CHOICE_3_5]
+                  << ", noul:2 T=" << fitted_table.bucket_temps[BUCKET_NOUL_2] << ")\n";
         std::cout << "  * Held-Out Calibration Metrics   : NLL " << nll_before << " -> " << nll_after
                   << " | ECE " << ece_before << " -> " << ece_after << "\n";
 
         if (!scan_ok || M_tot != 14 ||
             std::fabs(analytic_dx_marker0 - fd_dx_marker0) > 1e-3f || non_marker_grad_norm != 0.0f ||
-            !(final_m.loss < step0_m.loss && final_m.correct_count == B_laya) ||
+            !(final_m.loss < step0_m.loss && final_m.correct_count == B_marker) ||
             !(nll_after < nll_before && ece_after < ece_before)) {
             all_audit_gates_passed = false;
         }
     }
 
-    // --- [8] NEW LAYA SECTOR GATES: marker scorer correctness, variable-K
+    // --- [8] NEW OPTION-MARKER SECTOR GATES: marker scorer correctness, variable-K
     //         option CE, temperature calibration (task-17)
     {
         const int B_l = 4;
@@ -1729,8 +1729,8 @@ if (!(pw50_loss_final < pw50_loss_init && pw50_pos_recall >= 0.95f && pw1_pos_re
         }
         std::vector<int> gold_l = {0, 1, 4, 2};
         std::vector<int> qtypes_l = {0, 0, 1, 2};
-        LayaMarkerBatchIndex idx_l;
-        bool scan_ok = scan_token_ids_for_laya_markers(
+        MarkerBatchIndex idx_l;
+        bool scan_ok = scan_token_ids_for_option_markers(
             toks_l.data(), cu_l.data(), gold_l.data(), qtypes_l.data(),
             B_l, mask_l, idx_l);
         int M_l = (int)idx_l.marker_token_pos.size();
@@ -1740,7 +1740,7 @@ if (!(pw50_loss_final < pw50_loss_init && pw50_pos_recall >= 0.95f && pw1_pos_re
         for (int b = 0; b < B_l; ++b)
             scores_l[idx_l.opt_cu_seqlens[b] + idx_l.gold_option_idx[b]] = 5.0f;
         std::vector<float> probs_l(M_l), grads_l(M_l);
-        LayaStepMetrics met1 = compute_laya_variable_k_option_ce_and_backward(
+        OptionCEMetrics met1 = compute_variable_k_option_ce_and_backward(
             scores_l.data(), idx_l.opt_cu_seqlens.data(),
             idx_l.gold_option_idx.data(), probs_l.data(), grads_l.data(), B_l);
         // eval-2 (miss detection): every question's gold marker BURIED at 0.01,
@@ -1756,29 +1756,29 @@ if (!(pw50_loss_final < pw50_loss_init && pw50_pos_recall >= 0.95f && pw1_pos_re
             scores2_l[nb] = 5.0f;
         }
         std::vector<float> probs2_l(M_l), grads2_l(M_l);
-        LayaStepMetrics met2 = compute_laya_variable_k_option_ce_and_backward(
+        OptionCEMetrics met2 = compute_variable_k_option_ce_and_backward(
             scores2_l.data(), idx_l.opt_cu_seqlens.data(),
             idx_l.gold_option_idx.data(), probs2_l.data(), grads2_l.data(), B_l);
-        LayaTemperatureTable tbl;
-        fit_laya_temperature_table(scores_l.data(), idx_l.opt_cu_seqlens.data(),
+        TemperatureCalibration tbl;
+        fit_temperature_calibration(scores_l.data(), idx_l.opt_cu_seqlens.data(),
                                    idx_l.gold_option_idx.data(),
                                    qtypes_l.data(), B_l, tbl);
-        float ece = compute_laya_expected_calibration_error(
+        float ece = compute_expected_calibration_error(
             scores_l.data(), idx_l.opt_cu_seqlens.data(),
             idx_l.gold_option_idx.data(), qtypes_l.data(), B_l, tbl);
-        bool laya_ok = scan_ok && met1.total_questions == B_l
+        bool marker_ok = scan_ok && met1.total_questions == B_l
                   && met1.loss > 0.0f && std::isfinite(met1.loss)
                   && met1.argmax_accuracy == 1.0f
                   && met2.argmax_accuracy == 0.0f
                   && std::isfinite(ece) && ece >= 0.0f
                   && tbl.global_temp >= 0.5f && tbl.global_temp <= 5.0f;
-        std::cout << "  * [8] Laya sector: markers " << M_l << " | CE loss "
+        std::cout << "  * [8] option-marker sector: markers " << M_l << " | CE loss "
                   << met1.loss << " | argmax acc (gold-highest) "
                   << met1.argmax_accuracy << " | argmax acc (buried) "
                   << met2.argmax_accuracy << " | ECE " << ece
                   << " | global_temp " << tbl.global_temp << "\n";
-        if (!laya_ok) {
-            std::cout << "  * [8] LAYA SECTOR GATE FAILED\n";
+        if (!marker_ok) {
+            std::cout << "  * [8] OPTION-MARKER SECTOR GATE FAILED\n";
             all_audit_gates_passed = false;
         }
     }
@@ -1848,7 +1848,7 @@ if (!(pw50_loss_final < pw50_loss_init && pw50_pos_recall >= 0.95f && pw1_pos_re
 
 
     if (all_audit_gates_passed) {
-        std::cout << "\n[Success] All Gate-Checked Audit Items (PARTs 1-9: Q8_0/Q4_K/IQ3, GDN, MoE, GRPO, 28L Windowed, Safetensors, NPZ Crystal, 3-Arm Skew, Checkpoint/Resume, Laya Option-Marker Head & Low-Rank Predictor Head) Verified!\n";
+        std::cout << "\n[Success] All Gate-Checked Audit Items (PARTs 1-9: Q8_0/Q4_K/IQ3, GDN, MoE, GRPO, 28L Windowed, Safetensors, NPZ Classifier-Head, 3-Arm Skew, Checkpoint/Resume, Option-Marker Head & Low-Rank Predictor Head) Verified!\n";
         return 0;
     } else {
         std::cerr << "\n[FAILED] One or more verification gates did not pass!\n";

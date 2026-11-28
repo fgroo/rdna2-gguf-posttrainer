@@ -10,34 +10,34 @@
 
 /**
  * ============================================================================
- * SECTION 8.7: Laya (`convaiinnovations/laya`) `[MASK]` Option-Marker Scorer,
+ * SECTION 8.7: `[MASK]` Option-Marker Scorer,
  *              Variable-K Option Cross-Entropy, Argmax Check & Calibration
  * ============================================================================
  */
-enum LayaQuestionType : int {
-    LAYA_QTYPE_CHOICE = 0,
-    LAYA_QTYPE_SCORE  = 1,
-    LAYA_QTYPE_NOUL   = 2
+enum QuestionType : int {
+    QTYPE_CHOICE = 0,
+    QTYPE_SCORE  = 1,
+    QTYPE_NOUL   = 2
 };
 
-enum LayaCalibBucket : int {
-    LAYA_BUCKET_CHOICE_2    = 0,
-    LAYA_BUCKET_CHOICE_3_5  = 1,
-    LAYA_BUCKET_CHOICE_6P   = 2,
-    LAYA_BUCKET_SCORE_3_5   = 3,
-    LAYA_BUCKET_NOUL_2      = 4,
-    LAYA_NUM_CALIB_BUCKETS  = 5
+enum CalibrationBucket : int {
+    BUCKET_CHOICE_2    = 0,
+    BUCKET_CHOICE_3_5  = 1,
+    BUCKET_CHOICE_6P   = 2,
+    BUCKET_SCORE_3_5   = 3,
+    BUCKET_NOUL_2      = 4,
+    NUM_CALIB_BUCKETS  = 5
 };
 
-inline int resolve_laya_calib_bucket(int qtype, int K_options) {
-    if (qtype == LAYA_QTYPE_NOUL)  return LAYA_BUCKET_NOUL_2;
-    if (qtype == LAYA_QTYPE_SCORE) return LAYA_BUCKET_SCORE_3_5;
-    if (K_options <= 2)            return LAYA_BUCKET_CHOICE_2;
-    if (K_options <= 5)            return LAYA_BUCKET_CHOICE_3_5;
-    return LAYA_BUCKET_CHOICE_6P;
+inline int resolve_calibration_bucket(int qtype, int K_options) {
+    if (qtype == QTYPE_NOUL)  return BUCKET_NOUL_2;
+    if (qtype == QTYPE_SCORE) return BUCKET_SCORE_3_5;
+    if (K_options <= 2)            return BUCKET_CHOICE_2;
+    if (K_options <= 5)            return BUCKET_CHOICE_3_5;
+    return BUCKET_CHOICE_6P;
 }
 
-struct LayaMarkerBatchIndex {
+struct MarkerBatchIndex {
     int              num_questions = 0;
     int              total_markers = 0;
     std::vector<int> opt_cu_seqlens;
@@ -47,26 +47,26 @@ struct LayaMarkerBatchIndex {
     std::vector<int> gold_option_idx;
 };
 
-inline bool scan_token_ids_for_laya_markers(
+inline bool scan_token_ids_for_option_markers(
     const int* input_token_ids,
     const int* cu_seqlens,
     const int* gold_options,
     const int* qtypes,
     int B,
     int mask_token_id,
-    LayaMarkerBatchIndex& out_idx
+    MarkerBatchIndex& out_idx
 ) {
     out_idx.num_questions = B;
     out_idx.opt_cu_seqlens.assign(B + 1, 0);
     out_idx.marker_token_pos.clear();
     out_idx.marker_qtype.clear();
-    out_idx.question_qtypes.assign(B, LAYA_QTYPE_CHOICE);
+    out_idx.question_qtypes.assign(B, QTYPE_CHOICE);
     out_idx.gold_option_idx.assign(B, 0);
 
     for (int b = 0; b < B; ++b) {
         int seq_start = cu_seqlens[b];
         int seq_end   = cu_seqlens[b + 1];
-        int qt        = (qtypes != nullptr) ? qtypes[b] : LAYA_QTYPE_CHOICE;
+        int qt        = (qtypes != nullptr) ? qtypes[b] : QTYPE_CHOICE;
         out_idx.question_qtypes[b] = qt;
         out_idx.gold_option_idx[b] = (gold_options != nullptr) ? gold_options[b] : 0;
 
@@ -86,7 +86,7 @@ inline bool scan_token_ids_for_laya_markers(
     return out_idx.total_markers >= 2 * B;
 }
 
-__global__ void kernel_laya_gather_marker_hidden(
+__global__ void kernel_marker_gather_hidden(
     const float* __restrict__ x_final_norm,
     const int*   __restrict__ marker_token_pos,
     const int*   __restrict__ marker_qtype,
@@ -122,7 +122,7 @@ __global__ void kernel_laya_gather_marker_hidden(
 #endif
 }
 
-__global__ void kernel_laya_scatter_marker_gradients(
+__global__ void kernel_marker_scatter_gradients(
     const float* __restrict__ grad_H_markers,
     const int*   __restrict__ marker_token_pos,
     const int*   __restrict__ marker_qtype,
@@ -157,7 +157,7 @@ __global__ void kernel_laya_scatter_marker_gradients(
 #endif
 }
 
-struct LayaStepMetrics {
+struct OptionCEMetrics {
     float loss              = 0.0f;
     float argmax_accuracy   = 0.0f;
     float mean_answer_conf  = 0.0f;
@@ -166,7 +166,7 @@ struct LayaStepMetrics {
     int   total_questions   = 0;
 };
 
-inline LayaStepMetrics compute_laya_variable_k_option_ce_and_backward(
+inline OptionCEMetrics compute_variable_k_option_ce_and_backward(
     const float* opt_scores,
     const int*   opt_cu_seqlens,
     const int*   gold_option_idx,
@@ -177,7 +177,7 @@ inline LayaStepMetrics compute_laya_variable_k_option_ce_and_backward(
     float grad_denom = 0.0f  // v1.5.3 (Q4): >0 overrides the default 1/B mean;
                              // grad-accum passes 1 to get UNNORMALIZED sums
 ) {
-    LayaStepMetrics metrics{};
+    OptionCEMetrics metrics{};
     metrics.total_questions = B;
     if (B <= 0) return metrics;
     const float denom = (grad_denom > 0.0f) ? grad_denom : static_cast<float>(B);
@@ -227,24 +227,24 @@ inline LayaStepMetrics compute_laya_variable_k_option_ce_and_backward(
     return metrics;
 }
 
-struct LayaTemperatureTable {
-    float bucket_temps[LAYA_NUM_CALIB_BUCKETS] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+struct TemperatureCalibration {
+    float bucket_temps[NUM_CALIB_BUCKETS] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
     float global_temp                          = 1.0f;
 
     float get_temp(int qtype, int K_options, bool use_bucket = true) const {
         if (!use_bucket) return std::clamp(global_temp, 0.5f, 5.0f);
-        int b = resolve_laya_calib_bucket(qtype, K_options);
+        int b = resolve_calibration_bucket(qtype, K_options);
         return std::clamp(bucket_temps[b], 0.5f, 5.0f);
     }
 };
 
-inline float compute_laya_expected_calibration_error(
+inline float compute_expected_calibration_error(
     const float* opt_scores,
     const int*   opt_cu_seqlens,
     const int*   gold_option_idx,
     const int*   question_qtypes,
     int          B,
-    const LayaTemperatureTable& temp_table,
+    const TemperatureCalibration& temp_table,
     bool         use_bucket_temps = true,
     int          num_bins = 10,
     float*       out_nll  = nullptr
@@ -260,7 +260,7 @@ inline float compute_laya_expected_calibration_error(
         int m_end   = opt_cu_seqlens[b + 1];
         int K_b     = m_end - m_start;
         int y_b     = gold_option_idx[b];
-        int qt      = (question_qtypes != nullptr) ? question_qtypes[b] : LAYA_QTYPE_CHOICE;
+        int qt      = (question_qtypes != nullptr) ? question_qtypes[b] : QTYPE_CHOICE;
         float T     = temp_table.get_temp(qt, K_b, use_bucket_temps);
         float inv_T = 1.0f / T;
 
@@ -294,13 +294,13 @@ inline float compute_laya_expected_calibration_error(
     return ece;
 }
 
-inline void fit_laya_temperature_table(
+inline void fit_temperature_calibration(
     const float* opt_scores,
     const int*   opt_cu_seqlens,
     const int*   gold_option_idx,
     const int*   question_qtypes,
     int          B,
-    LayaTemperatureTable& out_table
+    TemperatureCalibration& out_table
 ) {
     constexpr float kPhi = 0.6180339887498949f;
     auto eval_subset_nll = [&](int target_bucket, float T_cand) -> float {
@@ -311,8 +311,8 @@ inline void fit_laya_temperature_table(
             int m_start = opt_cu_seqlens[b];
             int m_end   = opt_cu_seqlens[b + 1];
             int K_b     = m_end - m_start;
-            int qt      = (question_qtypes != nullptr) ? question_qtypes[b] : LAYA_QTYPE_CHOICE;
-            if (target_bucket >= 0 && resolve_laya_calib_bucket(qt, K_b) != target_bucket) continue;
+            int qt      = (question_qtypes != nullptr) ? question_qtypes[b] : QTYPE_CHOICE;
+            if (target_bucket >= 0 && resolve_calibration_bucket(qt, K_b) != target_bucket) continue;
 
             float max_s = opt_scores[m_start];
             for (int k = 1; k < K_b; ++k) max_s = std::max(max_s, opt_scores[m_start + k]);
@@ -346,12 +346,12 @@ inline void fit_laya_temperature_table(
     };
 
     out_table.global_temp = optimize_temp_1d(-1);
-    for (int bkt = 0; bkt < LAYA_NUM_CALIB_BUCKETS; ++bkt) {
+    for (int bkt = 0; bkt < NUM_CALIB_BUCKETS; ++bkt) {
         int cnt = 0;
         for (int b = 0; b < B; ++b) {
             int K_b = opt_cu_seqlens[b + 1] - opt_cu_seqlens[b];
-            int qt  = (question_qtypes != nullptr) ? question_qtypes[b] : LAYA_QTYPE_CHOICE;
-            if (resolve_laya_calib_bucket(qt, K_b) == bkt) cnt++;
+            int qt  = (question_qtypes != nullptr) ? question_qtypes[b] : QTYPE_CHOICE;
+            if (resolve_calibration_bucket(qt, K_b) == bkt) cnt++;
         }
         out_table.bucket_temps[bkt] = (cnt > 0) ? optimize_temp_1d(bkt) : out_table.global_temp;
     }

@@ -234,8 +234,9 @@ Full description: [docs/design.md](docs/design.md) and
   option-marker head has a production data path.
 - **Generation is out of scope.** The program trains on token sequences read
   from files; it does not sample.
-- **Unknown command-line options are ignored silently.** Check spelling; the
-  model description goes in `--desc`.
+- **Strict command line.** Unknown options are rejected with exit code 2;
+  `--help` lists every flag. The model description goes in `--desc` (a bare
+  positional argument also works).
 - **Smallest synthetic workload is host-only.** `gen_tiny_workload.py`
   produces NaN scores on a GPU; use `gen_green_workload.py` there.
 - **No full-parameter training, no multi-GPU, no bf16.**

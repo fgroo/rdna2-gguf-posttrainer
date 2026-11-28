@@ -7,10 +7,10 @@
 // ---------------------------------------------------------------------------
 #pragma once
 
-int run_laya_queue_mode(TrainerCLIOptions& cli);
+int run_queue_mode(TrainerCLIOptions& cli);
 
 // ---- 9.4 queue mode ---------------------------------------------------------
-namespace laya_queue {
+namespace marker_queue {
 
 // plain device-memory buffer (no managed paging — see v1.5 changelog)
 template <typename T>
@@ -136,4 +136,4 @@ inline bool write_safetensors_from(const std::string& path, const std::vector<St
     return bool(f);
 }
 
-} // namespace laya_queue
+} // namespace marker_queue

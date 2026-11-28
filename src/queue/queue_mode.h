@@ -10,7 +10,7 @@
 
 /**
  * ============================================================================
- * SECTION 9: REAL-MODEL LAYA JUDGE QUEUE MODE (v1.4)
+ * SECTION: QUEUE MODE (frozen encoder + decision head)
  *   --weights <safetensors> --rtok <v2> [--val-rtok <v2>] --out <dir>
  *   [--epochs N] [--lr F] [--batch-tokens T] [--ckpt-every N] [--keep-last N]
  *   [--resume <head ckpt>]
@@ -20,10 +20,10 @@
  * ============================================================================
  */
 
-inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
-    using namespace laya_queue;
+inline int run_queue_mode(TrainerCLIOptions& cli) {
+    using namespace marker_queue;
     std::cout << "========================================================================\n";
-    std::cout << " v1.4 LAYA JUDGE QUEUE MODE (real frozen encoder + trainable head)\n";
+    std::cout << " QUEUE MODE (frozen quantized encoder + trainable decision head)\n";
     std::cout << "========================================================================\n";
     if (cli.rtok_path.empty() || cli.weights_path.empty()) {
         std::cerr << "[queue] --rtok and --weights are required\n";
@@ -809,7 +809,7 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
         std::vector<float> h_sc(M), h_pr(M), h_gr(M, 0.f);
         QMEMCPY(h_sc.data(), s3v.data, M * 4, hipMemcpyDeviceToHost);
         if (q_async) hipStreamSynchronize(compute_stream);  // sync-default QMEMCPY is already blocking
-        LayaStepMetrics met = compute_laya_variable_k_option_ce_and_backward(
+        OptionCEMetrics met = compute_variable_k_option_ce_and_backward(
             h_sc.data(), ocu.data(), gv.data(), h_pr.data(),
             with_grad ? h_gr.data() : nullptr, Bq, nullptr, grad_denom);
         if (nq_out != nullptr) *nq_out += Bq;
@@ -1066,7 +1066,7 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
     }
 
     // ---- validation + temperature fit --------------------------------------------------
-    LayaTemperatureTable table;
+    TemperatureCalibration table;
     if (has_val) {
         std::vector<float> all_scores;
         std::vector<int> all_cu(1, 0), all_gold, all_qt;
@@ -1096,7 +1096,7 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
             }
         }
         if (nq > 0)
-            fit_laya_temperature_table(all_scores.data(), all_cu.data(), all_gold.data(), all_qt.data(), nq, table);
+            fit_temperature_calibration(all_scores.data(), all_cu.data(), all_gold.data(), all_qt.data(), nq, table);
         std::cout << "[queue] val NLL " << nll / std::max(1, nq) << " acc " << float(nok) / std::max(1, nq)
                   << " (" << nok << "/" << nq << ")\n";
         std::cout << "[queue] temps: choice:2 " << table.bucket_temps[0] << " | choice:3-5 " << table.bucket_temps[1]
@@ -1117,7 +1117,7 @@ inline int run_laya_queue_mode(TrainerCLIOptions& cli) {
             keep.push_back(std::move(h16));
             wt.push_back({p.name, "F16", size_t(p.rows), size_t(p.cols), keep.back().data()});
         }
-        std::vector<float> bt_(table.bucket_temps, table.bucket_temps + LAYA_NUM_CALIB_BUCKETS);
+        std::vector<float> bt_(table.bucket_temps, table.bucket_temps + NUM_CALIB_BUCKETS);
         auto avg = [&](std::initializer_list<int> ix) { float s = 0; for (int i : ix) s += bt_[i]; return s / int(ix.size()); };
         float tq[3] = {avg({0, 1, 2}), bt_[3], bt_[4]};
         std::vector<uint16_t> t16(3);

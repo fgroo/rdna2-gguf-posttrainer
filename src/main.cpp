@@ -17,7 +17,7 @@ int main(int argc, char** argv) {
     }
     if (!cli.rtok_path.empty()) {
         g_train_alloc_vram = true;
-        return run_laya_queue_mode(cli);
+        return run_queue_mode(cli);
     }
     return run_gate_suite(cli);
 }

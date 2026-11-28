@@ -15,6 +15,14 @@ behavior.
   working documents from the tree (all still available in the history).
 - Documented a precision loss in the default gradient path on batches with
   hundreds of questions (README, known issues). No code change.
+- Source split into module headers under `src/` (one translation unit,
+  `src/main.cpp`); the single-file source is gone. Zero compiler warnings
+  in both targets.
+- Neutral names throughout the code and program output; serialized names
+  (tensor names, file formats, config keys) are unchanged.
+- The command line is strict: unknown options are rejected with exit code 2
+  and `--help` lists the flags. Note: `--model-desc` was never a real flag —
+  earlier versions silently ignored it.
 
 ## v1.5.4 — 2026-11-18
 

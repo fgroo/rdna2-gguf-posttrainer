@@ -82,7 +82,20 @@ struct TrainerCLIOptions {
             } else if (arg == "--lr" && i + 1 < argc) {
                 lr = std::stof(argv[++i]);
             } else if (!arg.empty() && arg[0] != '-') {
-                desc_path = arg;
+                desc_path = arg;   // bare positional = model description
+            } else if (arg == "-h" || arg == "--help") {
+                std::cout <<
+                    "usage: rdna2-gguf-posttrainer [MODE]\n"
+                    "  <model-desc>                          run the gate suite (PARTs 1-9)\n"
+                    "  --weights F --rtok F [--val-rtok F]   queue mode (trains the decision head)\n"
+                    "  --predictor-train ...                 routing-predictor head training\n"
+                    "options: --desc F --out D --epochs N --lr F --batch-tokens T\n"
+                    "         --batch-tokens-cap N --grad-accum K --ckpt-every N --keep-last N\n"
+                    "         --resume F --force-streaming\n";
+                std::exit(0);
+            } else {
+                std::cerr << "error: unknown option '" << arg << "' (run with --help)\n";
+                std::exit(2);
             }
         }
     }
