@@ -12,8 +12,6 @@
  * SECTION 8.6: AMD 3D V-Cache (X3D) L3-Resident AVX2 + F16C CPU-SIMD Path
  * ============================================================================
  */
-#define RGGUF_HAS_POSIX_MMAP 1
-#define RGGUF_HAS_POSIX_MMAP 0
 // AVX2+F16C CPU-SIMD path (X3D L3-resident kernels + PART 9 dot1/dot4_f16_f32).
 // Previously a bare `#define ... 1` + `#define ... 0` silently disabled this
 // path (last definition wins), demoting all FP16 dots to the scalar fdot2

@@ -15,17 +15,22 @@ explicitly says so.
    the FP16 input-gradient kernels see full-scale values
    (README, known issues). This changes numerics relative to v1.5.4 and
    therefore goes through the full GPU checklist.
-3. **Activation checkpointing.** The arenas hold full activations — about
+3. **Check HIP API return values.** About 250 call sites deliberately ignore
+   the returned status and rely on the per-step synchronization and the
+   fail-fast checks instead (a documented decision, suppressed with one
+   compiler pragma). Auditing those sites and adding explicit error paths
+   would be genuine hardening.
+4. **Activation checkpointing.** The arenas hold full activations — about
    171 kB per token at ModernBERT-large dimensions. Saving FP16 layer
    inputs and recomputing inside the backward pass is what would let
    multi-gigabyte models keep a useful batch size
    ([memory-engine.md](memory-engine.md)).
-4. **Usability.** Unknown command-line options should be rejected with a
+5. **Usability.** Unknown command-line options should be rejected with a
    usage message instead of ignored. Neutral names in program output. Zero
    compiler warnings and one formatting style.
-5. **Dual-stream prefetch by default**, once the ROCm runtime defect is
+6. **Dual-stream prefetch by default**, once the ROCm runtime defect is
    fixed ([stability-rocm.md](stability-rocm.md)).
-6. **A real model of several billion parameters as a gate**, to exercise
+7. **A real model of several billion parameters as a gate**, to exercise
    the memory engine beyond a few hundred megabytes of weights.
 
 ## Native NVFP4 and MXFP8 weights

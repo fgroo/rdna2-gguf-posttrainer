@@ -36,6 +36,14 @@ extern "C" { volatile char g_rocr_heap_align_pad[ROCR_HEAP_PAD > 0 ? ROCR_HEAP_P
 #if defined(__HIPCC__)
 #include <hip/hip_runtime.h>
 #include <hip/hip_fp16.h>
+// ROCm marks every hipError_t-returning API [[nodiscard]]. Most call sites
+// here ignore the result on purpose: errors surface at the per-step
+// synchronization and through the fail-fast TRAINER_RT_ASSERT / envelope
+// checks (docs/stability-rocm.md), and the few sites that do check use an
+// explicit comparison. Silence the attribute warning for the rest.
+#if defined(__clang__)
+#pragma clang diagnostic ignored "-Wunused-value"
+#endif
 #define HIP_LAUNCH(kernel, grid, block, ...) \
     hipLaunchKernelGGL(kernel, grid, block, 0, 0, __VA_ARGS__)
 // v1.5.4 (Phase C/Q5): stream-explicit launch. Suite call sites stay on the

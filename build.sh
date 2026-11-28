@@ -13,7 +13,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-SRC="src/trainer.cpp"
+SRC="src/main.cpp"
 OUT="build"
 GPU_ARCH="${GPU_ARCH:-gfx1030}"
 FLAGS=(-O3 -std=c++17 -fopenmp -mavx2 -mf16c -mfma)
