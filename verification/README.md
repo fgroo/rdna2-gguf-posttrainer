@@ -9,6 +9,8 @@ directory.
 | `gen_green_workload.py <outdir> [--soak]` | standard library | The small model used for **GPU** smoke tests and soaks: two layers, d_model 256. `--soak` adds a 300-sequence training file. |
 | `gen_tiny_workload.py <outdir>` | NumPy | A still smaller model (d_model 128) with a ~41k-token training set, for **host-build** bit-diffs. Do not use it on a GPU: it produces NaN scores there. |
 | `gen_accum_pair.py <outdir>` | NumPy | Two datasets for comparing the two gradient paths (single batch vs `--grad-accum`); uses the tiny model's weights and description. |
+| `gen_edge_cases.py <outdir> [--stress]` | standard library | Out-of-contract datasets that must be refused with exit code 2; with `--stress` also the long-sequence stress input. |
+| `compare_exports.py <runA> <runB>` | standard library | Compares two queue-mode output directories tensor by tensor — largest difference and cosine similarity, weights and gradients summarized separately. |
 
 `--batch-tokens` is only a lower bound for the automatic batch size. To
 force small batches, lower the upper bound with `--batch-tokens-cap`.
@@ -28,9 +30,31 @@ $B --weights $W --rtok /tmp/rgp-smoke/train_soak.rtok --val-rtok /tmp/rgp-smoke/
 
 Both runs must exit 0 with a finite `val NLL`. The first logs
 `residency: RESIDENT`, the second `residency: STREAMING`. Each trains
-15 batches and reports throughput every ten steps. Two runs of the same
-command should agree on validation NLL within run-to-run noise of GPU
-atomics.
+15 batches and reports throughput every ten steps.
+
+To compare two runs — the same command twice, or resident against
+streaming — run `python3 verification/compare_exports.py <runA> <runB>`:
+it prints the largest difference and the cosine similarity per file. The
+host build gives exactly identical files; on a GPU expect a largest
+absolute weight difference of a few 1e-3, the noise floor of
+non-deterministic atomics. Anything larger deserves a look.
+
+## Refusals must happen before any upload
+
+These checks run on the host, so either binary can be used. Each command
+must print a reason and exit with code 2:
+
+```bash
+python3 verification/gen_green_workload.py /tmp/rgp-smoke
+python3 verification/gen_edge_cases.py /tmp/rgp-edge
+B=./build/rdna2-gguf-posttrainer
+E="--weights /tmp/rgp-smoke/tiny.safetensors --desc /tmp/rgp-smoke/tiny.desc --epochs 1 --batch-tokens 256 --batch-tokens-cap 256"
+$B $E --rtok /tmp/rgp-edge/seq_over_bt.rtok   --out /tmp/rgp-edge/o1   # sequence longer than the batch
+$B $E --rtok /tmp/rgp-edge/seq_over_3840.rtok --out /tmp/rgp-edge/o2   # sequence over 3840 tokens
+$B $E --rtok /tmp/rgp-edge/zero_marker.rtok   --out /tmp/rgp-edge/o3   # sequence without option markers
+$B --weights /tmp/rgp-smoke/tiny.safetensors --desc /tmp/rgp-smoke/tiny.desc \
+   --rtok /tmp/rgp-smoke/train.rtok --out /tmp/rgp-edge/o4 --batch-tokens-cap 40000   # cap above 32768
+```
 
 ## Host-build bit-diff (behavior-preserving changes)
 
