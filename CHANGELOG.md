@@ -2,10 +2,9 @@
 
 Notable user-visible changes. The complete history is in the git log.
 
-## Unreleased
+## v1.6.0 — 2026-11-30
 
-Repository groundwork for the first public release. No change in training
-behavior.
+First public release.
 
 - Source moved to `src/trainer.cpp`. The per-version patch notes that used
   to be stacked at the top of that file now live here.
