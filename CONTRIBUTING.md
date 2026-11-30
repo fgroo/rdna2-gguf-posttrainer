@@ -23,9 +23,11 @@ as unverified; do not describe it as tested.
 
 ## Branches
 
-- `dev` — integration branch. Nothing lands here before the checks above pass.
-- `main` — releases only.
-- Feature work happens on short-lived branches cut from `dev`.
+This repository holds released versions only: `main` and tags. Day-to-day
+development — the integration branch and every GPU-gated commit leading up
+to a release — happens in a separate repository; each release arrives here
+as a fast-forward of `main`. Pull requests against `main` are welcome and
+go through the same checks.
 
 ## House rules
 
