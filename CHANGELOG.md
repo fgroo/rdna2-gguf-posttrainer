@@ -2,7 +2,7 @@
 
 Notable user-visible changes. The complete history is in the git log.
 
-## v1.6.0 — 2026-11-30
+## v0.6.7 — 2026-11-30
 
 First public release.
 
