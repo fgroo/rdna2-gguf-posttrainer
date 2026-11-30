@@ -46,9 +46,9 @@ extern "C" { volatile char g_rocr_heap_align_pad[ROCR_HEAP_PAD > 0 ? ROCR_HEAP_P
 #endif
 #define HIP_LAUNCH(kernel, grid, block, ...) \
     hipLaunchKernelGGL(kernel, grid, block, 0, 0, __VA_ARGS__)
-// v1.5.4 (Phase C/Q5): stream-explicit launch. Suite call sites stay on the
-// legacy HIP_LAUNCH (oracle untouched); the queue path launches everything
-// on compute_stream through QLAUNCH -> HIP_LAUNCH_S.
+// Stream-explicit launch. Used by the helpers that take a stream argument
+// (zero_device_buffer_in_stream, launch_adamw_step_fp32); everything else
+// launches on the legacy stream through HIP_LAUNCH.
 #define HIP_LAUNCH_S(kernel, stream, grid, block, ...) \
     hipLaunchKernelGGL(kernel, grid, block, 0, stream, __VA_ARGS__)
 #else

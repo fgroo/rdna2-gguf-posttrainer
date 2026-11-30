@@ -23,6 +23,10 @@ behavior.
 - The command line is strict: unknown options are rejected with exit code 2
   and `--help` lists the flags. Note: `--model-desc` was never a real flag —
   earlier versions silently ignored it.
+- **Removed the opt-in dual-stream prefetch** (`TRAINER_ASYNC_STREAM`,
+  `TRAINER_SYNC_STREAM`). It never produced a correct training step: startup
+  crash under ROCm 10.1; under 7.2 GPU page faults and an untrained result
+  while reporting success. Queue mode always runs on a single stream.
 
 ## v1.5.4 — 2026-11-18
 

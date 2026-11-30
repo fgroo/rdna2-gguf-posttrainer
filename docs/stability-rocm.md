@@ -93,10 +93,21 @@ is the one that crashes — `hipMemcpy` in one program, the second
   a probe that detects the defect for a given invocation and the script
   that produces the patched copy; see its README.
 
-### Why dual-stream prefetch is opt-in
+### Lessons from a failed dual-stream variant
 
-The streaming design copies layer *n+1* while layer *n* computes, which
-needs a second stream and events. On the affected runtime that second
-stream creation crashed about half of all startups, so the feature ships
-behind `TRAINER_ASYNC_STREAM=1`. It becomes the default again once the
-runtime is fixed.
+A variant that copied layer *n+1* while layer *n* computes — a second
+stream plus events — was built and removed. On ROCm 10.1 the second stream
+creation hit the defect above. On ROCm 7.2 the run *appeared* to succeed:
+exit code 0, a `DONE` line, eleven times the normal steps per second — with
+an untrained model and ten `PERMISSION_FAULTS` page faults in the kernel
+journal, because kernels faulted and the ignored return values swallowed
+the errors. Three rules follow, and they apply to any future explicit-stream
+work here:
+
+- **Check every API return value on a path that uses explicit streams.**
+  The single-stream path may rely on the per-step synchronization; an
+  overlapped path may not.
+- **Audit buffer lifetimes.** Freeing memory that a non-default stream still
+  reads is not deferred the way it is for the legacy stream.
+- **Treat a suspiciously fast run as a failure.** A step rate far above the
+  measured baseline means work is not happening.

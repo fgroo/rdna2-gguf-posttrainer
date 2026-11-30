@@ -29,65 +29,15 @@ inline int run_queue_mode(TrainerCLIOptions& cli) {
         std::cerr << "[queue] --rtok and --weights are required\n";
         return 2;
     }
-    // ---- Execution mode: ZERO-STREAM DEFAULT ---------------------------------
-    // All queue kernels run in strict program order on the legacy stream —
-    // the head-arena diet's aliased slice views (W0/W1/W2/gG) rely on that
-    // order. Streaming transfers are BLOCKING hipMemcpy from the packed
-    // per-layer pinned slab: one memcpy per layer instead of seven
-    // per-tensor copies. No streams, no events, no fences — nothing new is
-    // allocated, so nothing new can crash.
-    //
-    // Dual-stream prefetch is OPT-IN (TRAINER_ASYNC_STREAM=1) because, under
-    // ROCm 10.1.0 / HIP 7.16.0, any hipStreamCreateWithFlags in this binary
-    // is a startup lottery: ROCr zeroes an internal object with ALIGNED YMM
-    // stores (vmovdqa) on a 16-byte-aligned heap chunk, so roughly half of
-    // the invocations die at the first stream creation regardless of
-    // env/argv padding, while a binary that never creates a stream is
-    // stable and hits the same fault instruction in hipMemcpy instead. A
-    // 500 ms sleep between the two creates produced both queues and a full
-    // encode once — evidence of a lazy background allocation race upstream,
-    // not a fix. Make it the default again after an AMD fix. Details:
-    // docs/stability-rocm.md.
-    // Legacy knob TRAINER_SYNC_STREAM=1 is accepted as a no-op (its
-    // semantics ARE the default path).
-    const bool async_stream = getenv("TRAINER_ASYNC_STREAM") != nullptr;
-    if (getenv("TRAINER_SYNC_STREAM") != nullptr)
-        std::cout << "[queue] note: legacy sync semantics are the default since v1.5.4.2"
-                     " (TRAINER_ASYNC_STREAM=1 opts into dual-stream prefetch)\n";
-    hipStream_t compute_stream = 0, copy_stream = 0;  // 0 works as null on HIP ptr type and the int stub
-    hipEvent_t ev_h2d_done[2] = {0, 0}, ev_comp_done[2] = {0, 0}, ev_upload = 0;
-    if (async_stream) {
-        // OPT-IN, upstream-defect gated: read docs/stability-rocm.md before
-        // enabling on ROCm 10.1.0 (~50% startup segfault observed there).
-        if (hipStreamCreateWithFlags(&compute_stream, hipStreamNonBlocking) != hipSuccess ||
-            hipStreamCreateWithFlags(&copy_stream, hipStreamNonBlocking) != hipSuccess) {
-            (void)hipGetLastError();
-            std::cerr << "[queue] stream create failed (known ROCm 10.1.0 defect, see docs/stability-rocm.md)\n";
-            return 2;
-        }
-        std::cout << "[queue] TRAINER_ASYNC_STREAM=1: dual-stream prefetch (opt-in, ~50% startup-crash under ROCm 10.1.0)\n";
-        for (int i = 0; i < 2; ++i) {
-            if (hipEventCreateWithFlags(&ev_h2d_done[i], hipEventDisableTiming) != hipSuccess ||
-                hipEventCreateWithFlags(&ev_comp_done[i], hipEventDisableTiming) != hipSuccess) {
-                std::cerr << "[queue] event create failed\n";
-                return 2;
-            }
-        }
-        if (hipEventCreateWithFlags(&ev_upload, hipEventDisableTiming) != hipSuccess) {
-            std::cerr << "[queue] upload-fence event create failed\n";
-            return 2;
-        }
-    } else {
-        std::cout << "[queue] streaming mode: LEGACY-SERIAL (zero streams, packed per-layer"
-                     " sync transfers; TRAINER_ASYNC_STREAM=1 for dual-stream prefetch)\n";
-    }
-    const bool q_async = async_stream;
-#define QLAUNCH(kernel, grid, block, ...) \
-    do { if (q_async) HIP_LAUNCH_S(kernel, compute_stream, grid, block, __VA_ARGS__); \
-         else HIP_LAUNCH(kernel, grid, block, __VA_ARGS__); } while (0)
-#define QMEMCPY(dst, src, bytes, kind) \
-    (q_async ? hipMemcpyAsync((dst), (src), (bytes), (kind), compute_stream) \
-             : hipMemcpy((dst), (src), (bytes), (kind)))
+    // ---- Execution: one stream, strict program order --------------------------
+    // Every queue kernel runs on the legacy stream in program order — the
+    // head-arena diet's aliased slice views (W0/W1/W2/gG) rely on that order.
+    // Streaming transfers are blocking hipMemcpy from the packed per-layer
+    // pinned slab: one copy per layer instead of seven per-tensor copies.
+    // There are no explicit streams or events: a dual-stream prefetch variant
+    // was tried and removed because it never produced a correct training step
+    // on any runtime (docs/roadmap.md).
+    std::cout << "[queue] execution: single stream, blocking weight transfers\n";
 
     ServedModelDescription model_desc;
     if (!model_desc.load_from_file(cli.desc_path.c_str())) { std::cerr << "[queue] desc load failed\n"; return 2; }
@@ -438,117 +388,89 @@ inline int run_queue_mode(TrainerCLIOptions& cli) {
     auto encode = [&](const std::vector<int>& ids, const std::vector<int>& cu) {
         int T = int(ids.size()), B = int(cu.size()) - 1, S_len = 0;
         for (int i = 0; i < B; ++i) S_len = std::max(S_len, cu[i + 1] - cu[i]);
-        // v1.5.4 (Q10 rule 2): retire the previous batch's pinned-buffer DMAs
-        // before the host reuses meta_stage/emb_stage (no per-micro-batch
-        // device sync under --grad-accum K > 1 — the event is the fence).
-        // Sync-default: uploads are blocking hipMemcpy, reuse is safe without
-        // the fence; events only exist in the async opt-in path.
-        if (q_async) hipEventSynchronize(ev_upload);
         std::memcpy(meta_stage, ids.data(), size_t(T) * sizeof(int));
-        QMEMCPY(d_ids.data, meta_stage, size_t(T) * sizeof(int), hipMemcpyHostToDevice);
+        hipMemcpy(d_ids.data, meta_stage, size_t(T) * sizeof(int), hipMemcpyHostToDevice);
         std::memcpy(meta_stage, cu.data(), size_t(B + 1) * sizeof(int));
-        QMEMCPY(d_cu.data, meta_stage, size_t(B + 1) * sizeof(int), hipMemcpyHostToDevice);
+        hipMemcpy(d_cu.data, meta_stage, size_t(B + 1) * sizeof(int), hipMemcpyHostToDevice);
         for (int t = 0; t < T; ++t)
             std::memcpy(emb_stage + size_t(t) * D, emb_host.data() + size_t(ids[t]) * D, size_t(D) * 4);
-        QMEMCPY(xa.data, emb_stage, size_t(T) * D * 4, hipMemcpyHostToDevice);
-        if (q_async) hipEventRecord(ev_upload, compute_stream);
-        QLAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),xa.data, d_emb_norm.data, nullptr, xb.data, emn.data, ers.data, T, D, 1e-5f);
+        hipMemcpy(xa.data, emb_stage, size_t(T) * D * 4, hipMemcpyHostToDevice);
+        HIP_LAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),xa.data, d_emb_norm.data, nullptr, xb.data, emn.data, ers.data, T, D, 1e-5f);
         float* xin = xb.data;
         float* xout = xa.data;
-        // v1.5.4 (Q5): prefetch prologue — layer 0 into slot 0. Async opt-in:
-        // fenced with ev_comp_done[0] because under --grad-accum K > 1 the
-        // previous micro-batch may still be reading slot 0 (no device sync
-        // between micro-batches). Sync-default: single-stream program order
-        // makes the fences redundant; transfers stay stream-ordered.
+        // Streaming mode only: stage the frozen weights layer by layer in a
+        // two-slot device slab. Slot l & 1 holds layer l; the layer views in
+        // gpu_staging are bound to those slots at startup. Copies are
+        // blocking, so writing layer l+1 into the other slot is ordered after
+        // the compute that read that slot as layer l-1.
         if (!is_resident) {
-            if (q_async) hipStreamWaitEvent(copy_stream, ev_comp_done[0], 0);
             char* dst0 = gpu_staging.stage_slab.data;
             const char* src0;
             if (gpu_staging.h_packed_pinned) {
                 src0 = gpu_staging.h_packed;
             } else {
-                if (q_async) hipEventSynchronize(ev_h2d_done[0]);  // ring slot 0 free
                 std::memcpy(gpu_staging.h_bounce, gpu_staging.h_packed, gpu_staging.layer_stride);
                 src0 = gpu_staging.h_bounce;
             }
-            if (q_async)
-                hipMemcpyAsync(dst0, src0, gpu_staging.layer_stride, hipMemcpyHostToDevice, copy_stream);
-            else
-                hipMemcpy(dst0, src0, gpu_staging.layer_stride, hipMemcpyHostToDevice);
-            if (q_async) hipEventRecord(ev_h2d_done[0], copy_stream);
+            hipMemcpy(dst0, src0, gpu_staging.layer_stride, hipMemcpyHostToDevice);
             gpu_staging.total_streamed_bytes += gpu_staging.layer_stride;
         }
         for (int l = 0; l < num_layers; ++l) {
-            const int cur = l & 1, nxt = (l + 1) & 1;
-            if (!is_resident) {
-                // Q5 prefetch (async opt-in): enqueue layer l+1 into slot nxt
-                // once prior compute on that slot retired (ev_comp_done
-                // fence), then hold compute until slot cur's H2D retired.
-                // Sync-default: one stream = program order serializes
-                // copy(l+1) behind compute(l-1, same slot) — no fences.
-                if (l + 1 < num_layers) {
-                    if (q_async) hipStreamWaitEvent(copy_stream, ev_comp_done[nxt], 0);
-                    char* dst1 = gpu_staging.stage_slab.data + size_t(nxt) * gpu_staging.layer_stride;
-                    const char* src1;
-                    if (gpu_staging.h_packed_pinned) {
-                        src1 = gpu_staging.h_packed + size_t(l + 1) * gpu_staging.layer_stride;
-                    } else {
-                        if (q_async) hipEventSynchronize(ev_h2d_done[nxt]);  // ring slot nxt free
-                        std::memcpy(gpu_staging.h_bounce + size_t(nxt) * gpu_staging.layer_stride,
-                                    gpu_staging.h_packed + size_t(l + 1) * gpu_staging.layer_stride,
-                                    gpu_staging.layer_stride);
-                        src1 = gpu_staging.h_bounce + size_t(nxt) * gpu_staging.layer_stride;
-                    }
-                    if (q_async)
-                        hipMemcpyAsync(dst1, src1, gpu_staging.layer_stride, hipMemcpyHostToDevice, copy_stream);
-                    else
-                        hipMemcpy(dst1, src1, gpu_staging.layer_stride, hipMemcpyHostToDevice);
-                    if (q_async) hipEventRecord(ev_h2d_done[nxt], copy_stream);
-                    gpu_staging.total_streamed_bytes += gpu_staging.layer_stride;
+            if (!is_resident && l + 1 < num_layers) {
+                const int nxt = (l + 1) & 1;
+                char* dst1 = gpu_staging.stage_slab.data + size_t(nxt) * gpu_staging.layer_stride;
+                const char* src1;
+                if (gpu_staging.h_packed_pinned) {
+                    src1 = gpu_staging.h_packed + size_t(l + 1) * gpu_staging.layer_stride;
+                } else {
+                    std::memcpy(gpu_staging.h_bounce + size_t(nxt) * gpu_staging.layer_stride,
+                                gpu_staging.h_packed + size_t(l + 1) * gpu_staging.layer_stride,
+                                gpu_staging.layer_stride);
+                    src1 = gpu_staging.h_bounce + size_t(nxt) * gpu_staging.layer_stride;
                 }
-                if (q_async) hipStreamWaitEvent(compute_stream, ev_h2d_done[cur], 0);
+                hipMemcpy(dst1, src1, gpu_staging.layer_stride, hipMemcpyHostToDevice);
+                gpu_staging.total_streamed_bytes += gpu_staging.layer_stride;
             }
             bool loc = (layer_sched[l] == LAYER_ATTN_LOCAL);
             float theta = loc ? model_desc.local_rope_theta : model_desc.rope_theta;
             int win = loc ? model_desc.attention_window_size : 0;
-            if (has_anw[l]) QLAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),xin, d_anw[l].data, nullptr, xn.data, emn.data, ers.data, T, D, 1e-5f);
-            else QLAUNCH(kernel_vector_copy, dim3(div_ceil(T * D, 64)), dim3(64), xn.data, xin, T * D);
-            QLAUNCH(kernel_quantize_fp32_to_q8_1, dim3(div_ceil(T * nb_D, 64)), dim3(64), xn.data, q8D.data, T * nb_D);
-            QLAUNCH(kernel_gguf_forward_dp4a, dim3(div_ceil(D, 32), T), dim3(32, 1),
+            if (has_anw[l]) HIP_LAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),xin, d_anw[l].data, nullptr, xn.data, emn.data, ers.data, T, D, 1e-5f);
+            else HIP_LAUNCH(kernel_vector_copy, dim3(div_ceil(T * D, 64)), dim3(64), xn.data, xin, T * D);
+            HIP_LAUNCH(kernel_quantize_fp32_to_q8_1, dim3(div_ceil(T * nb_D, 64)), dim3(64), xn.data, q8D.data, T * nb_D);
+            HIP_LAUNCH(kernel_gguf_forward_dp4a, dim3(div_ceil(D, 32), T), dim3(32, 1),
                        gpu_staging.mat_for(l, 0).ptr(), q8D.data, ql.data, T, D, nb_D, gpu_staging.mat_for(l, 0).is_q4_0());
-            QLAUNCH(kernel_gguf_forward_dp4a, dim3(div_ceil(D_kv, 32), T), dim3(32, 1),
+            HIP_LAUNCH(kernel_gguf_forward_dp4a, dim3(div_ceil(D_kv, 32), T), dim3(32, 1),
                        gpu_staging.mat_for(l, 1).ptr(), q8D.data, kl.data, T, D_kv, nb_D, gpu_staging.mat_for(l, 1).is_q4_0());
-            QLAUNCH(kernel_gguf_forward_dp4a, dim3(div_ceil(D_kv, 32), T), dim3(32, 1),
+            HIP_LAUNCH(kernel_gguf_forward_dp4a, dim3(div_ceil(D_kv, 32), T), dim3(32, 1),
                        gpu_staging.mat_for(l, 2).ptr(), q8D.data, vl.data, T, D_kv, nb_D, gpu_staging.mat_for(l, 2).is_q4_0());
             int qp = T * H_q * (Dh / 2), kp = T * H_kv * (Dh / 2);
-            QLAUNCH(kernel_rope_forward, dim3(div_ceil(qp, 64)), dim3(64), ql.data, qr.data, d_cu.data, T, B, S_len, H_q, Dh, theta);
-            QLAUNCH(kernel_rope_forward, dim3(div_ceil(kp, 64)), dim3(64), kl.data, kr.data, d_cu.data, T, B, S_len, H_kv, Dh, theta);
-            QLAUNCH(kernel_flash_attention_windowed_forward, dim3(div_ceil(T * H_q, 64)), dim3(64),
+            HIP_LAUNCH(kernel_rope_forward, dim3(div_ceil(qp, 64)), dim3(64), ql.data, qr.data, d_cu.data, T, B, S_len, H_q, Dh, theta);
+            HIP_LAUNCH(kernel_rope_forward, dim3(div_ceil(kp, 64)), dim3(64), kl.data, kr.data, d_cu.data, T, B, S_len, H_kv, Dh, theta);
+            HIP_LAUNCH(kernel_flash_attention_windowed_forward, dim3(div_ceil(T * H_q, 64)), dim3(64),
                        qr.data, kr.data, vl.data, d_cu.data, etmp.data, ao.data, T, B, S_len, H_q, H_kv, Dh, false, win);
             if (getenv("V14DBG")) { hipDeviceSynchronize(); fprintf(stderr, "[dbg] layer %d attn ok\n", l); }
-            QLAUNCH(kernel_quantize_fp32_to_q8_1, dim3(div_ceil(T * nb_D, 64)), dim3(64), ao.data, q8D.data, T * nb_D);
-            QLAUNCH(kernel_gguf_forward_dp4a, dim3(div_ceil(D, 32), T), dim3(32, 1),
+            HIP_LAUNCH(kernel_quantize_fp32_to_q8_1, dim3(div_ceil(T * nb_D, 64)), dim3(64), ao.data, q8D.data, T * nb_D);
+            HIP_LAUNCH(kernel_gguf_forward_dp4a, dim3(div_ceil(D, 32), T), dim3(32, 1),
                        gpu_staging.mat_for(l, 3).ptr(), q8D.data, etmp.data, T, D, nb_D, gpu_staging.mat_for(l, 3).is_q4_0());
-            QLAUNCH(kernel_vector_add, dim3(div_ceil(T * D, 64)), dim3(64), xout, xin, etmp.data, T * D);
-            if (has_fnw[l]) QLAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),xout, d_fnw[l].data, nullptr, xn.data, emn.data, ers.data, T, D, 1e-5f);
-            else QLAUNCH(kernel_vector_copy, dim3(div_ceil(T * D, 64)), dim3(64), xn.data, xout, T * D);
-            QLAUNCH(kernel_quantize_fp32_to_q8_1, dim3(div_ceil(T * nb_D, 64)), dim3(64), xn.data, q8D.data, T * nb_D);
-            QLAUNCH(kernel_gguf_forward_dp4a, dim3(div_ceil(M_ffn, 32), T), dim3(32, 1),
+            HIP_LAUNCH(kernel_vector_add, dim3(div_ceil(T * D, 64)), dim3(64), xout, xin, etmp.data, T * D);
+            if (has_fnw[l]) HIP_LAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),xout, d_fnw[l].data, nullptr, xn.data, emn.data, ers.data, T, D, 1e-5f);
+            else HIP_LAUNCH(kernel_vector_copy, dim3(div_ceil(T * D, 64)), dim3(64), xn.data, xout, T * D);
+            HIP_LAUNCH(kernel_quantize_fp32_to_q8_1, dim3(div_ceil(T * nb_D, 64)), dim3(64), xn.data, q8D.data, T * nb_D);
+            HIP_LAUNCH(kernel_gguf_forward_dp4a, dim3(div_ceil(M_ffn, 32), T), dim3(32, 1),
                        gpu_staging.mat_for(l, 4).ptr(), q8D.data, fa.data, T, M_ffn, nb_D, gpu_staging.mat_for(l, 4).is_q4_0());
-            QLAUNCH(kernel_gguf_forward_dp4a, dim3(div_ceil(M_ffn, 32), T), dim3(32, 1),
+            HIP_LAUNCH(kernel_gguf_forward_dp4a, dim3(div_ceil(M_ffn, 32), T), dim3(32, 1),
                        gpu_staging.mat_for(l, 5).ptr(), q8D.data, fb.data, T, M_ffn, nb_D, gpu_staging.mat_for(l, 5).is_q4_0());
-            QLAUNCH(kernel_geglu_forward, dim3(div_ceil(T * M_ffn, 64)), dim3(64), fa.data, fb.data, fg.data, T * M_ffn);
-            QLAUNCH(kernel_quantize_fp32_to_q8_1, dim3(div_ceil(T * nb_M, 64)), dim3(64), fg.data, q8M.data, T * nb_M);
-            QLAUNCH(kernel_gguf_forward_dp4a, dim3(div_ceil(D, 32), T), dim3(32, 1),
+            HIP_LAUNCH(kernel_geglu_forward, dim3(div_ceil(T * M_ffn, 64)), dim3(64), fa.data, fb.data, fg.data, T * M_ffn);
+            HIP_LAUNCH(kernel_quantize_fp32_to_q8_1, dim3(div_ceil(T * nb_M, 64)), dim3(64), fg.data, q8M.data, T * nb_M);
+            HIP_LAUNCH(kernel_gguf_forward_dp4a, dim3(div_ceil(D, 32), T), dim3(32, 1),
                        gpu_staging.mat_for(l, 6).ptr(), q8M.data, etmp.data, T, D, nb_M, gpu_staging.mat_for(l, 6).is_q4_0());
-            QLAUNCH(kernel_vector_add, dim3(div_ceil(T * D, 64)), dim3(64), xout, xout, etmp.data, T * D);
-            if (!is_resident && q_async) hipEventRecord(ev_comp_done[cur], compute_stream);
+            HIP_LAUNCH(kernel_vector_add, dim3(div_ceil(T * D, 64)), dim3(64), xout, xout, etmp.data, T * D);
             std::swap(xin, xout);
         }
-        QLAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),xin, d_final_norm.data, nullptr, xn.data, emn.data, ers.data, T, D, 1e-5f);
-        // v1.5.4: no host sync here — the head launches below are on the same
-        // compute_stream (program order), and the per-step device sync (Q10)
-        // retires everything once per training step.
+        HIP_LAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),xin, d_final_norm.data, nullptr, xn.data, emn.data, ers.data, T, D, 1e-5f);
+        // No host synchronization here: the head launches below follow on the
+        // same stream in program order, and the per-step device sync retires
+        // everything once per training step.
         return xn.data;
     };
 
@@ -728,28 +650,22 @@ inline int run_queue_mode(TrainerCLIOptions& cli) {
         for (int m2 = 0; m2 < M; ++m2)
             TRAINER_RT_ASSERT(gp_[m2] >= 0 && gp_[m2] < T,
                               "marker pos %d out of range at m=%d (T=%d)", gp_[m2], m2, T);
-        // v1.5.4 (Q10 rule 2): retire the previous batch's pinned-buffer DMAs
-        // before reusing meta_stage; record ev_upload AFTER these copies so
-        // encode()'s fence at the top of the same batch covers them too.
-        // Sync-default: QMEMCPY is a blocking hipMemcpy — no fence needed.
-        if (q_async) hipEventSynchronize(ev_upload);
         if (T > 0) {
             std::memcpy(meta_stage, tqt.data(), size_t(T) * sizeof(int));
-            QMEMCPY(d_tqt.data, meta_stage, size_t(T) * sizeof(int), hipMemcpyHostToDevice);
+            hipMemcpy(d_tqt.data, meta_stage, size_t(T) * sizeof(int), hipMemcpyHostToDevice);
         }
         if (M > 0) {
             std::memcpy(meta_stage, gp_.data(), size_t(M) * sizeof(int));
-            QMEMCPY(d_mpos.data, meta_stage, size_t(M) * sizeof(int), hipMemcpyHostToDevice);
+            hipMemcpy(d_mpos.data, meta_stage, size_t(M) * sizeof(int), hipMemcpyHostToDevice);
         }
-        if (q_async) hipEventRecord(ev_upload, compute_stream);
         // v1.5: Pcache removed — probs recomputed in the backward kernels
         if (getenv("V14DBG")) fprintf(stderr, "[dbg] batch T=%d B=%d M=%d: encoding...\n", T, B, M);
         float* enc = encode(ids, cu);
         if (getenv("V14DBG")) fprintf(stderr, "[dbg] encode done\n");
 
         // forward: r0 = enc + type_emb
-        QLAUNCH(kernel_vector_copy, dim3(div_ceil(T * D, 64)), dim3(64),r0.data, enc, T * D);
-        QLAUNCH(kernel_add_qtype_emb, dim3(div_ceil(T * D, 64)), dim3(64),r0.data, head.get("type_emb.weight")->w.data, d_tqt.data, T, D);
+        HIP_LAUNCH(kernel_vector_copy, dim3(div_ceil(T * D, 64)), dim3(64),r0.data, enc, T * D);
+        HIP_LAUNCH(kernel_add_qtype_emb, dim3(div_ceil(T * D, 64)), dim3(64),r0.data, head.get("type_emb.weight")->w.data, d_tqt.data, T, D);
         float* res = r0.data;
         float *h_a = h1.data, *h_b = h2.data;
         float *L1m = m1a.data, *L1r = r1a.data, *L2m = m2a.data, *L2r = r2a.data;
@@ -759,15 +675,15 @@ inline int run_queue_mode(TrainerCLIOptions& cli) {
             float* out_r = (l == 0) ? h_a : h_b;
             float* ln1m = (l == 0) ? L1m : L1mb, *ln1r = (l == 0) ? L1r : L1rb;
             float* ln2m = (l == 0) ? L2m : L2mb, *ln2r = (l == 0) ? L2r : L2rb;
-            QLAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),res, head.get(p + "norm1.weight")->w.data, head.get(p + "norm1.bias")->w.data,
+            HIP_LAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),res, head.get(p + "norm1.weight")->w.data, head.get(p + "norm1.bias")->w.data,
                                             xn1.data, ln1m, ln1r, T, D, 1e-5f);
-            QLAUNCH(kernel_dense_gemm_forward_fdot2, dim3(div_ceil(3 * D, 32), T), dim3(32, 1),
+            HIP_LAUNCH(kernel_dense_gemm_forward_fdot2, dim3(div_ceil(3 * D, 32), T), dim3(32, 1),
                        xn1.data, head.get(p + "self_attn.in_proj.weight")->w.data,
                        head.get(p + "self_attn.in_proj.bias")->w.data, qkv.data, T, D, 3 * D);
             for (int b = 0; b < B; ++b) {
                 int L = cu[b + 1] - cu[b];
                 if (L <= 1) continue;
-                QLAUNCH(kernel_head_mha_fwd, dim3(dim3(L, H_q)), dim3(64),qkv.data + int64_t(cu[b]) * 3 * D,
+                HIP_LAUNCH(kernel_head_mha_fwd, dim3(dim3(L, H_q)), dim3(64),qkv.data + int64_t(cu[b]) * 3 * D,
                                                           attn.data + int64_t(cu[b]) * D,
                                                           Mrow.data + int64_t(cu[b]) * H_q,
                                                           Srow.data + int64_t(cu[b]) * H_q,
@@ -775,67 +691,66 @@ inline int run_queue_mode(TrainerCLIOptions& cli) {
             }
             // v1.5.3 diet Stage 1: out_proj residual fused into the GEMM
             // epilogue (attnp slice eliminated, numerics unchanged)
-            QLAUNCH(kernel_dense_gemm_forward_fdot2_residual, dim3(div_ceil(D, 32), T), dim3(32, 1),
+            HIP_LAUNCH(kernel_dense_gemm_forward_fdot2_residual, dim3(div_ceil(D, 32), T), dim3(32, 1),
                        attn.data, head.get(p + "self_attn.out_proj.weight")->w.data,
                        head.get(p + "self_attn.out_proj.bias")->w.data, res, out_r, T, D, D);
-            QLAUNCH(kernel_vector_copy, dim3(div_ceil(T * D, 64)), dim3(64),(l == 0) ? n2in_a.data : n2in_b.data, out_r, T * D);
-            QLAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),out_r, head.get(p + "norm2.weight")->w.data, head.get(p + "norm2.bias")->w.data,
+            HIP_LAUNCH(kernel_vector_copy, dim3(div_ceil(T * D, 64)), dim3(64),(l == 0) ? n2in_a.data : n2in_b.data, out_r, T * D);
+            HIP_LAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),out_r, head.get(p + "norm2.weight")->w.data, head.get(p + "norm2.bias")->w.data,
                                             xn2.data, ln2m, ln2r, T, D, 1e-5f);
-            QLAUNCH(kernel_dense_gemm_forward_fdot2, dim3(div_ceil(4 * D, 32), T), dim3(32, 1),
+            HIP_LAUNCH(kernel_dense_gemm_forward_fdot2, dim3(div_ceil(4 * D, 32), T), dim3(32, 1),
                        xn2.data, head.get(p + "linear1.weight")->w.data, head.get(p + "linear1.bias")->w.data, f1.data, T, D, 4 * D);
-            QLAUNCH(kernel_gelu_fwd, dim3(div_ceil(T * 4 * D, 64)), dim3(64), f1.data, g1.data, T * 4 * D);
+            HIP_LAUNCH(kernel_gelu_fwd, dim3(div_ceil(T * 4 * D, 64)), dim3(64), f1.data, g1.data, T * 4 * D);
             // v1.5.3 diet Stage 1: linear2 residual fused into the GEMM
             // epilogue (f2 slice eliminated, numerics unchanged; c_prev
             // aliases y — per-element read-before-write, no hazard)
-            QLAUNCH(kernel_dense_gemm_forward_fdot2_residual, dim3(div_ceil(D, 32), T), dim3(32, 1),
+            HIP_LAUNCH(kernel_dense_gemm_forward_fdot2_residual, dim3(div_ceil(D, 32), T), dim3(32, 1),
                        g1.data, head.get(p + "linear2.weight")->w.data,
                        head.get(p + "linear2.bias")->w.data, out_r, out_r, T, 4 * D, D);
             res = out_r;
         }
-        QLAUNCH(kernel_gather_rows, dim3(div_ceil(M * D, 64)), dim3(64),res, d_mpos.data, mhid.data, M, D);
-        QLAUNCH(kernel_layernorm_fwd, dim3(M), dim3(64),mhid.data, head.get("scorer.0.weight")->w.data, head.get("scorer.0.bias")->w.data,
+        HIP_LAUNCH(kernel_gather_rows, dim3(div_ceil(M * D, 64)), dim3(64),res, d_mpos.data, mhid.data, M, D);
+        HIP_LAUNCH(kernel_layernorm_fwd, dim3(M), dim3(64),mhid.data, head.get("scorer.0.weight")->w.data, head.get("scorer.0.bias")->w.data,
                                         sn.data, mm.data, rr.data, M, D, 1e-5f);
-        QLAUNCH(kernel_dense_gemm_forward_fdot2, dim3(div_ceil(D, 32), M), dim3(32, 1),
+        HIP_LAUNCH(kernel_dense_gemm_forward_fdot2, dim3(div_ceil(D, 32), M), dim3(32, 1),
                    sn.data, head.get("scorer.1.weight")->w.data, head.get("scorer.1.bias")->w.data, s1v.data, M, D, D);
-        QLAUNCH(kernel_gelu_fwd, dim3(div_ceil(M * D, 64)), dim3(64), s1v.data, s2v.data, M * D);
-        QLAUNCH(kernel_dense_gemm_forward_fdot2, dim3(1, M), dim3(32, 1),
+        HIP_LAUNCH(kernel_gelu_fwd, dim3(div_ceil(M * D, 64)), dim3(64), s1v.data, s2v.data, M * D);
+        HIP_LAUNCH(kernel_dense_gemm_forward_fdot2, dim3(1, M), dim3(32, 1),
                    s2v.data, head.get("scorer.3.weight")->w.data, head.get("scorer.3.bias")->w.data, s3v.data, M, D, 1);
         if (getenv("V14DBG")) fprintf(stderr, "[dbg] head fwd done\n");
         // v1.5 FIX (the "Page not present" fault): this option-CE is HOST code.
         // It must never receive GPU-only pointers. Scores come down, probs and
         // grads are computed on the host, the grad goes back up for backward.
-        // v1.5.4: async on compute_stream + stream sync (a sync hipMemcpy on
-        // the legacy stream would not order against compute_stream).
         std::vector<float> h_sc(M), h_pr(M), h_gr(M, 0.f);
-        QMEMCPY(h_sc.data(), s3v.data, M * 4, hipMemcpyDeviceToHost);
-        if (q_async) hipStreamSynchronize(compute_stream);  // sync-default QMEMCPY is already blocking
+        // The copy below is blocking: every kernel of the forward pass has
+        // completed when it returns.
+        hipMemcpy(h_sc.data(), s3v.data, M * 4, hipMemcpyDeviceToHost);
         OptionCEMetrics met = compute_variable_k_option_ce_and_backward(
             h_sc.data(), ocu.data(), gv.data(), h_pr.data(),
             with_grad ? h_gr.data() : nullptr, Bq, nullptr, grad_denom);
         if (nq_out != nullptr) *nq_out += Bq;
-        if (with_grad) QMEMCPY(gsc.data, h_gr.data(), M * 4, hipMemcpyHostToDevice);
+        if (with_grad) hipMemcpy(gsc.data, h_gr.data(), M * 4, hipMemcpyHostToDevice);
         if (scores_out) scores_out->swap(h_sc);
         if (!with_grad) return met.loss;
 
         // ---- backward: head only ------------------------------------------------
         if (apply_update)
-            for (auto& p : head.params) zero_device_buffer_in_stream(p.g, compute_stream);
+            for (auto& p : head.params) zero_device_buffer_in_stream(p.g);
         // scorer
-        QLAUNCH(kernel_dense_gemm_backward_dw_db_fdot2, dim3(div_ceil(D, 64)), dim3(64),
+        HIP_LAUNCH(kernel_dense_gemm_backward_dw_db_fdot2, dim3(div_ceil(D, 64)), dim3(64),
                    s2v.data, gsc.data, head.get("scorer.3.weight")->g.data, head.get("scorer.3.bias")->g.data, M, D, 1);
-        QLAUNCH(kernel_dense_gemm_backward_dx_fdot2, dim3(div_ceil(D, 32), M), dim3(32, 1),
+        HIP_LAUNCH(kernel_dense_gemm_backward_dx_fdot2, dim3(div_ceil(D, 32), M), dim3(32, 1),
                    gsc.data, head.get("scorer.3.weight")->w.data, s2v.data, M, D, 1);
-        QLAUNCH(kernel_gelu_bwd, dim3(div_ceil(M * D, 64)), dim3(64), s2v.data, s1v.data, s1v.data, M * D);
-        QLAUNCH(kernel_dense_gemm_backward_dw_db_fdot2, dim3(div_ceil(D * D, 64)), dim3(64),
+        HIP_LAUNCH(kernel_gelu_bwd, dim3(div_ceil(M * D, 64)), dim3(64), s2v.data, s1v.data, s1v.data, M * D);
+        HIP_LAUNCH(kernel_dense_gemm_backward_dw_db_fdot2, dim3(div_ceil(D * D, 64)), dim3(64),
                    sn.data, s1v.data, head.get("scorer.1.weight")->g.data, head.get("scorer.1.bias")->g.data, M, D, D);
-        QLAUNCH(kernel_dense_gemm_backward_dx_fdot2, dim3(div_ceil(D, 32), M), dim3(32, 1),
+        HIP_LAUNCH(kernel_dense_gemm_backward_dx_fdot2, dim3(div_ceil(D, 32), M), dim3(32, 1),
                    s1v.data, head.get("scorer.1.weight")->w.data, sn.data, M, D, D);
-        QLAUNCH(kernel_layernorm_bwd_dx, dim3(M, 1), dim3(64), sn.data, mhid.data, head.get("scorer.0.weight")->w.data,
+        HIP_LAUNCH(kernel_layernorm_bwd_dx, dim3(M, 1), dim3(64), sn.data, mhid.data, head.get("scorer.0.weight")->w.data,
                    mm.data, rr.data, dsc.data, M, D);
-        QLAUNCH(kernel_layernorm_bwd_wb, dim3(div_ceil(D, 64)), dim3(64),
+        HIP_LAUNCH(kernel_layernorm_bwd_wb, dim3(div_ceil(D, 64)), dim3(64),
                    sn.data, mhid.data, mm.data, rr.data, head.get("scorer.0.weight")->g.data, head.get("scorer.0.bias")->g.data, M, D);
-        hipMemsetAsync(G.data, 0, G.bytes(), compute_stream);  // v1.5.4 (Q10 rule 3)
-        QLAUNCH(kernel_add_rows, dim3(div_ceil(M * D, 64)), dim3(64),G.data, dsc.data, d_mpos.data, M, D);
+        hipMemsetAsync(G.data, 0, G.bytes(), 0);  // v1.5.4 (Q10 rule 3)
+        HIP_LAUNCH(kernel_add_rows, dim3(div_ceil(M * D, 64)), dim3(64),G.data, dsc.data, d_mpos.data, M, D);
         // head layers in reverse; G = grad wrt layer output; result = grad wrt layer input
         for (int l = 1; l >= 0; --l) {
             std::string p = "head.layers." + std::to_string(l) + ".";
@@ -850,57 +765,57 @@ inline int run_queue_mode(TrainerCLIOptions& cli) {
             // from the intact layer-0 input and the saved n2in_a before the
             // backward consumes them.
             if (l == 0) {
-                QLAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),res_in, head.get(p + "norm1.weight")->w.data,
+                HIP_LAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),res_in, head.get(p + "norm1.weight")->w.data,
                                                 head.get(p + "norm1.bias")->w.data,
                                                 xn1.data, lnm1, lnrl, T, D, 1e-5f);
-                QLAUNCH(kernel_dense_gemm_forward_fdot2, dim3(div_ceil(3 * D, 32), T), dim3(32, 1),
+                HIP_LAUNCH(kernel_dense_gemm_forward_fdot2, dim3(div_ceil(3 * D, 32), T), dim3(32, 1),
                            xn1.data, head.get(p + "self_attn.in_proj.weight")->w.data,
                            head.get(p + "self_attn.in_proj.bias")->w.data, qkv.data, T, D, 3 * D);
                 for (int b = 0; b < B; ++b) {
                     int L = cu[b + 1] - cu[b];
                     if (L <= 1) continue;
-                    QLAUNCH(kernel_head_mha_fwd, dim3(dim3(L, H_q)), dim3(64),qkv.data + int64_t(cu[b]) * 3 * D,
+                    HIP_LAUNCH(kernel_head_mha_fwd, dim3(dim3(L, H_q)), dim3(64),qkv.data + int64_t(cu[b]) * 3 * D,
                                                               attn.data + int64_t(cu[b]) * D,
                                                               Mrow.data + int64_t(cu[b]) * H_q,
                                                               Srow.data + int64_t(cu[b]) * H_q,
                                                               L, H_q, Dh);
                 }
-                QLAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),n2in_a.data, head.get(p + "norm2.weight")->w.data,
+                HIP_LAUNCH(kernel_layernorm_fwd, dim3(T), dim3(64),n2in_a.data, head.get(p + "norm2.weight")->w.data,
                                                 head.get(p + "norm2.bias")->w.data,
                                                 xn2.data, m2, r2, T, D, 1e-5f);
-                QLAUNCH(kernel_dense_gemm_forward_fdot2, dim3(div_ceil(4 * D, 32), T), dim3(32, 1),
+                HIP_LAUNCH(kernel_dense_gemm_forward_fdot2, dim3(div_ceil(4 * D, 32), T), dim3(32, 1),
                            xn2.data, head.get(p + "linear1.weight")->w.data,
                            head.get(p + "linear1.bias")->w.data, f1.data, T, D, 4 * D);
-                QLAUNCH(kernel_gelu_fwd, dim3(div_ceil(T * 4 * D, 64)), dim3(64), f1.data, g1.data, T * 4 * D);
+                HIP_LAUNCH(kernel_gelu_fwd, dim3(div_ceil(T * 4 * D, 64)), dim3(64), f1.data, g1.data, T * 4 * D);
             }
             // MLP branch: dMLP = G + LN2_bwd(G)
-            QLAUNCH(kernel_dense_gemm_backward_dw_db_fdot2, dim3(div_ceil(D * 4 * D, 64)), dim3(64),
+            HIP_LAUNCH(kernel_dense_gemm_backward_dw_db_fdot2, dim3(div_ceil(D * 4 * D, 64)), dim3(64),
                        g1.data, G.data, head.get(p + "linear2.weight")->g.data, head.get(p + "linear2.bias")->g.data, T, 4 * D, D);
-            QLAUNCH(kernel_dense_gemm_backward_dx_fdot2, dim3(div_ceil(4 * D, 32), T), dim3(32, 1),
+            HIP_LAUNCH(kernel_dense_gemm_backward_dx_fdot2, dim3(div_ceil(4 * D, 32), T), dim3(32, 1),
                        G.data, head.get(p + "linear2.weight")->w.data, g1.data, T, 4 * D, D);
-            QLAUNCH(kernel_gelu_bwd, dim3(div_ceil(T * 4 * D, 64)), dim3(64), g1.data, f1.data, g1.data, T * 4 * D);
-            QLAUNCH(kernel_dense_gemm_backward_dw_db_fdot2, dim3(div_ceil(4 * D * D, 64)), dim3(64),
+            HIP_LAUNCH(kernel_gelu_bwd, dim3(div_ceil(T * 4 * D, 64)), dim3(64), g1.data, f1.data, g1.data, T * 4 * D);
+            HIP_LAUNCH(kernel_dense_gemm_backward_dw_db_fdot2, dim3(div_ceil(4 * D * D, 64)), dim3(64),
                        xn2.data, g1.data, head.get(p + "linear1.weight")->g.data, head.get(p + "linear1.bias")->g.data, T, D, 4 * D);
-            QLAUNCH(kernel_dense_gemm_backward_dx_fdot2, dim3(div_ceil(D, 32), T), dim3(32, 1),
+            HIP_LAUNCH(kernel_dense_gemm_backward_dx_fdot2, dim3(div_ceil(D, 32), T), dim3(32, 1),
                        g1.data, head.get(p + "linear1.weight")->w.data, dxn2.data, T, D, 4 * D);
             // norm2 backward reads the layer's norm2 INPUT, saved before the
             // in-place residual add clobbered out_r in forward
-            QLAUNCH(kernel_layernorm_bwd_dx, dim3(T, 1), dim3(64), dxn2.data,
+            HIP_LAUNCH(kernel_layernorm_bwd_dx, dim3(T, 1), dim3(64), dxn2.data,
                        (l == 0) ? n2in_a.data : n2in_b.data, head.get(p + "norm2.weight")->w.data,
                        m2, r2, tmpA.data, T, D);
-            QLAUNCH(kernel_layernorm_bwd_wb, dim3(div_ceil(D, 64)), dim3(64),
+            HIP_LAUNCH(kernel_layernorm_bwd_wb, dim3(div_ceil(D, 64)), dim3(64),
                        dxn2.data, (l == 0) ? n2in_a.data : n2in_b.data, m2, r2,
                        head.get(p + "norm2.weight")->g.data, head.get(p + "norm2.bias")->g.data, T, D);
             // tmpA = dL/d(layer output 1) = G + LN2_bwd_dx(G)
-            QLAUNCH(kernel_vector_add, dim3(div_ceil(T * D, 64)), dim3(64), tmpA.data, tmpA.data, G.data, T * D);
+            HIP_LAUNCH(kernel_vector_add, dim3(div_ceil(T * D, 64)), dim3(64), tmpA.data, tmpA.data, G.data, T * D);
             // attention branch (attnp also fed out1 residually -> its upstream
             // grad is dL/dout1 = tmpA, NOT the layer-output grad G)
-            QLAUNCH(kernel_dense_gemm_backward_dw_db_fdot2, dim3(div_ceil(D * D, 64)), dim3(64),
+            HIP_LAUNCH(kernel_dense_gemm_backward_dw_db_fdot2, dim3(div_ceil(D * D, 64)), dim3(64),
                        attn.data, tmpA.data, head.get(p + "self_attn.out_proj.weight")->g.data,
                        head.get(p + "self_attn.out_proj.bias")->g.data, T, D, D);
-            QLAUNCH(kernel_dense_gemm_backward_dx_fdot2, dim3(div_ceil(D, 32), T), dim3(32, 1),
+            HIP_LAUNCH(kernel_dense_gemm_backward_dx_fdot2, dim3(div_ceil(D, 32), T), dim3(32, 1),
                        tmpA.data, head.get(p + "self_attn.out_proj.weight")->w.data, dattn.data, T, D, D);
-            hipMemsetAsync(dqkv.data, 0, dqkv.bytes(), compute_stream);  // v1.5.4 (Q10 rule 3)
+            hipMemsetAsync(dqkv.data, 0, dqkv.bytes(), 0);  // v1.5.4 (Q10 rule 3)
             for (int b = 0; b < B; ++b) {
                 int L = cu[b + 1] - cu[b];
                 if (L <= 1) continue;
@@ -911,33 +826,32 @@ inline int run_queue_mode(TrainerCLIOptions& cli) {
                 const float* Mrowb = Mrow.data + int64_t(cu[b]) * H_q;
                 const float* Srowb = Srow.data + int64_t(cu[b]) * H_q;
                 dim3 g(L, H_q);
-                QLAUNCH(kernel_head_mha_bwd_D, dim3(g), dim3(64),dout, qkvb, Drowb, Mrowb, Srowb, L, H_q, Dh);
-                QLAUNCH(kernel_head_mha_bwd_dq, dim3(g), dim3(64),dout, qkvb, Drowb, Mrowb, Srowb, dqkvb, L, H_q, Dh);
-                QLAUNCH(kernel_head_mha_bwd_dk, dim3(g), dim3(64),dout, qkvb, Drowb, Mrowb, Srowb, dqkvb, L, H_q, Dh);
-                QLAUNCH(kernel_head_mha_bwd_dv, dim3(g), dim3(64),dout, qkvb, Mrowb, Srowb, dqkvb, L, H_q, Dh);
+                HIP_LAUNCH(kernel_head_mha_bwd_D, dim3(g), dim3(64),dout, qkvb, Drowb, Mrowb, Srowb, L, H_q, Dh);
+                HIP_LAUNCH(kernel_head_mha_bwd_dq, dim3(g), dim3(64),dout, qkvb, Drowb, Mrowb, Srowb, dqkvb, L, H_q, Dh);
+                HIP_LAUNCH(kernel_head_mha_bwd_dk, dim3(g), dim3(64),dout, qkvb, Drowb, Mrowb, Srowb, dqkvb, L, H_q, Dh);
+                HIP_LAUNCH(kernel_head_mha_bwd_dv, dim3(g), dim3(64),dout, qkvb, Mrowb, Srowb, dqkvb, L, H_q, Dh);
             }
-            QLAUNCH(kernel_dense_gemm_backward_dw_db_fdot2, dim3(div_ceil(3 * D * D, 64)), dim3(64),
+            HIP_LAUNCH(kernel_dense_gemm_backward_dw_db_fdot2, dim3(div_ceil(3 * D * D, 64)), dim3(64),
                        xn1.data, dqkv.data, head.get(p + "self_attn.in_proj.weight")->g.data,
                        head.get(p + "self_attn.in_proj.bias")->g.data, T, D, 3 * D);
-            QLAUNCH(kernel_dense_gemm_backward_dx_fdot2, dim3(div_ceil(3 * D, 32), T), dim3(32, 1),
+            HIP_LAUNCH(kernel_dense_gemm_backward_dx_fdot2, dim3(div_ceil(3 * D, 32), T), dim3(32, 1),
                        dqkv.data, head.get(p + "self_attn.in_proj.weight")->w.data, dxn1.data, T, D, 3 * D);
-            QLAUNCH(kernel_layernorm_bwd_dx, dim3(T, 1), dim3(64), dxn1.data, attn_in,
+            HIP_LAUNCH(kernel_layernorm_bwd_dx, dim3(T, 1), dim3(64), dxn1.data, attn_in,
                        head.get(p + "norm1.weight")->w.data, lnm1, lnrl, tmpB.data, T, D);
-            QLAUNCH(kernel_layernorm_bwd_wb, dim3(div_ceil(D, 64)), dim3(64),
+            HIP_LAUNCH(kernel_layernorm_bwd_wb, dim3(div_ceil(D, 64)), dim3(64),
                        dxn1.data, attn_in, lnm1, lnrl, head.get(p + "norm1.weight")->g.data, head.get(p + "norm1.bias")->g.data, T, D);
             // G(next input) = dL/dout1 (= tmpA, already includes the residual G)
             //                + dATTN-input path (tmpB); adding G again here
             //                double-counted the layer-output grad
-            QLAUNCH(kernel_vector_copy, dim3(div_ceil(T * D, 64)), dim3(64), G.data, tmpA.data, T * D);
-            QLAUNCH(kernel_vector_add, dim3(div_ceil(T * D, 64)), dim3(64), G.data, G.data, tmpB.data, T * D);
+            HIP_LAUNCH(kernel_vector_copy, dim3(div_ceil(T * D, 64)), dim3(64), G.data, tmpA.data, T * D);
+            HIP_LAUNCH(kernel_vector_add, dim3(div_ceil(T * D, 64)), dim3(64), G.data, G.data, tmpB.data, T * D);
         }
-        QLAUNCH(kernel_type_emb_bwd, dim3(div_ceil(D, 64)), dim3(64),G.data, d_tqt.data, head.get("type_emb.weight")->g.data, T, D);
+        HIP_LAUNCH(kernel_type_emb_bwd, dim3(div_ceil(D, 64)), dim3(64),G.data, d_tqt.data, head.get("type_emb.weight")->g.data, T, D);
         if (getenv("V14DBG")) fprintf(stderr, "[dbg] backward done\n");
         if (apply_update) {
             for (auto& p : head.params)
                 launch_adamw_step_fp32(p.w.data, p.g.data, p.m.data, p.v.data,
-                                       p.rows * p.cols, cli.lr, 0.9f, 0.999f, 1e-8f, 0.01f, global_step, 1.0f,
-                                       compute_stream);
+                                       p.rows * p.cols, cli.lr, 0.9f, 0.999f, 1e-8f, 0.01f, global_step, 1.0f);
         }
         return met.loss;
     };
@@ -1027,7 +941,7 @@ inline int run_queue_mode(TrainerCLIOptions& cli) {
                 // toward micro-batches with fewer valid option markers.
                 long long nq_sum = 0;
                 float loss_sum = 0.f;
-                for (auto& p : head.params) zero_device_buffer_in_stream(p.g, compute_stream);
+                for (auto& p : head.params) zero_device_buffer_in_stream(p.g);
                 for (int k = bi; k < g_end; ++k)
                     loss_sum += run_batch(train, batches[k], true, nullptr,
                                           /*apply_update=*/false, /*grad_denom=*/1.0f, &nq_sum);
@@ -1036,7 +950,7 @@ inline int run_queue_mode(TrainerCLIOptions& cli) {
                 for (auto& p : head.params)
                     launch_adamw_step_fp32(p.w.data, p.g.data, p.m.data, p.v.data,
                                            p.rows * p.cols, cli.lr, 0.9f, 0.999f, 1e-8f, 0.01f,
-                                           global_step, 1.0f / denom, compute_stream);
+                                           global_step, 1.0f / denom);
                 hipDeviceSynchronize();
                 loss = loss_sum / denom;
             }
@@ -1195,17 +1109,6 @@ inline int run_queue_mode(TrainerCLIOptions& cli) {
     }
     std::cout << "[queue] DONE epochs=" << cli.epochs << " steps=" << global_step << "\n";
     hipDeviceSynchronize();  // v1.5.2 (Q10): deterministic teardown before frees
-    // v1.5.4 (Q10 rule 6/Q5): async opt-in only — retire copy_stream DMA,
-    // then destroy events/streams explicitly so no unretired SDMA/AQL packets
-    // overlap the hipFree/hipHostFree in the destructors below. The
-    // zero-stream default has nothing to destroy.
-    if (q_async) {
-        hipStreamSynchronize(copy_stream);
-        for (int i = 0; i < 2; ++i) { hipEventDestroy(ev_h2d_done[i]); hipEventDestroy(ev_comp_done[i]); }
-        hipEventDestroy(ev_upload);
-        if (copy_stream != compute_stream) hipStreamDestroy(copy_stream);
-        hipStreamDestroy(compute_stream);
-    }
     if (gpu_staging.h_bounce) hipHostFree(gpu_staging.h_bounce);
     if (gpu_staging.h_packed) {
         if (gpu_staging.h_packed_pinned) hipHostFree(gpu_staging.h_packed);

@@ -24,6 +24,9 @@ case "$target" in
   *) echo "usage: $0 [gpu|cpu|all]" >&2; exit 2 ;;
 esac
 mkdir -p "$OUT"
+# Remove previous binaries first: a failed build must never leave a stale
+# binary that looks like a fresh one.
+rm -f "$OUT/rdna2-gguf-posttrainer" "$OUT/rdna2-gguf-posttrainer-cpu"
 
 if [[ "$target" == cpu || "$target" == all ]]; then
   echo "[build] cpu -> $OUT/rdna2-gguf-posttrainer-cpu"

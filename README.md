@@ -161,8 +161,6 @@ checkpoints to and from `.safetensors`, `.pt` or `.npz`. Run it with
 | Environment variable | Effect |
 |---|---|
 | `TRAINER_FORCE_STREAMING=1` | same as `--force-streaming` |
-| `TRAINER_ASYNC_STREAM=1` | opt in to dual-stream prefetch. Crashes at startup on roughly half of all runs under ROCm 10.1 — see [docs/stability-rocm.md](docs/stability-rocm.md) |
-| `TRAINER_SYNC_STREAM=1` | accepted, no effect (single-stream execution is the default) |
 | `TRAINER_ALLOW_ANY_GPU=1` | skip the gfx1030 check |
 | `V14DBG=1` | verbose trace of the encoder, head and backward passes |
 | `HIP_VISIBLE_DEVICES` | standard HIP setting; pin the discrete GPU on machines that also have an iGPU |

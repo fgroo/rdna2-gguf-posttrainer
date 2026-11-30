@@ -87,9 +87,10 @@ live inside the scorer window.
 ## Execution
 
 Queue mode runs everything on one stream in program order. That order is
-what makes the shared slices above safe. Dual-stream prefetch (weights of
-layer *n+1* copied while layer *n* computes) is implemented but opt-in, for
-a reason unrelated to this design: see [stability-rocm.md](stability-rocm.md).
+what makes the shared slices above safe. Dual-stream prefetch (copying the
+weights of layer *n+1* while layer *n* computes) is not part of the engine:
+an attempt was removed after it failed to produce a correct training step on
+every runtime it was tried on ([roadmap.md](roadmap.md)).
 
 There is one device synchronization per training step and one before
 teardown. No per-batch allocations happen anywhere in the training loop.

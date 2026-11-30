@@ -28,8 +28,14 @@ explicitly says so.
 5. **Formatting style.** Zero compiler warnings and neutral names are done;
    one clang-format style for the whole tree is still open. (The strict
    command line shipped with the split.)
-6. **Dual-stream prefetch by default**, once the ROCm runtime defect is
-   fixed ([stability-rocm.md](stability-rocm.md)).
+6. **Dual-stream prefetch, done properly.** Copying layer *n+1* while
+   layer *n* computes should hide most of the streaming transfer time. A
+   first variant was removed: it crashed at startup on ROCm 10.1 and, on
+   7.2, page-faulted silently while reporting success with an untrained
+   model. A new attempt must audit buffer lifetimes under explicit streams,
+   check every API return value on that path, and be accepted only by a GPU
+   test that asserts a *trained* result
+   ([stability-rocm.md](stability-rocm.md)).
 7. **A real model of several billion parameters as a gate**, to exercise
    the memory engine beyond a few hundred megabytes of weights.
 
