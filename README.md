@@ -87,7 +87,7 @@ ends with a `[queue] val NLL …` line and exit code 0.
 ./build/rdna2-gguf-posttrainer examples/model_desc/modernbert-large-q8_0.model_desc
 ```
 
-This takes several minutes and **must** finish with exit code 0 and the line
+This takes about three minutes on an RX 6800 and **must** finish with exit code 0 and the line
 `[Success] All Gate-Checked Audit Items (PARTs 1-9: …) Verified!`. Run it
 after every build and before any training run you care about. It writes
 regenerated artifacts into the current directory (all git-ignored). Without
@@ -215,9 +215,11 @@ Full description: [docs/design.md](docs/design.md) and
   the display.
 - **Sequence and batch limits.** Sequences up to 3840 tokens, batches up to
   32768 tokens.
-- **Very long packed batches can crash.** A stress input of 30 sequences of
-  3500 tokens each crashed queue mode in testing. Real data so far uses
-  sequences of a few hundred tokens.
+- **A long-sequence stress input crashed under ROCm 10.1.** Thirty
+  sequences of 3500 tokens each crashed queue mode on that runtime, for
+  reasons never found. The same input trains through on ROCm 7.2 (eight
+  steps, about 85 s). If it crashes for you, please report GPU and ROCm
+  version.
 - **Gradient precision on batches with many questions.** With the default
   `--grad-accum 1`, the option-marker gradient is divided by the number of
   questions in the batch before it enters the FP16 backward kernels, and

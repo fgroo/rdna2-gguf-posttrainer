@@ -23,6 +23,10 @@ behavior.
 - The command line is strict: unknown options are rejected with exit code 2
   and `--help` lists the flags. Note: `--model-desc` was never a real flag —
   earlier versions silently ignored it.
+- GPU-verified on an RX 6800 with ROCm 7.2: gate suite reproduced with every
+  reference number verbatim, queue smoke in both residency modes,
+  determinism within the measured noise floor, all refusal cases. The
+  long-sequence stress input that crashed under ROCm 10.1 trains through.
 - **Removed the opt-in dual-stream prefetch** (`TRAINER_ASYNC_STREAM`,
   `TRAINER_SYNC_STREAM`). It never produced a correct training step: startup
   crash under ROCm 10.1; under 7.2 GPU page faults and an untrained result

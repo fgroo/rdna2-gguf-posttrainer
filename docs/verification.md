@@ -8,7 +8,7 @@ description, it runs nine parts and exits 0 only if every gate passes:
 echo $?        # 0
 ```
 
-It takes several minutes on an RX 6800. Artifacts it produces (checkpoints,
+It takes about three minutes (192 s) on an RX 6800 with ROCm 7.2. Artifacts it produces (checkpoints,
 `.npz` files, a default description) land in the current directory and are
 git-ignored.
 
@@ -28,7 +28,8 @@ git-ignored.
 
 ## Reference values
 
-From a passing run on an RX 6800 with ROCm 7.2. Finite-difference values
+From a passing run on an RX 6800 with ROCm 7.2 (reproduced verbatim on
+every build of this release). Finite-difference values
 are the analytic gradient followed by the numerical one; they agree to the
 FP16/FP32 noise floor of the kernel.
 
@@ -73,6 +74,25 @@ matters:
 4. The known bad inputs are still refused: a batch larger than the chosen
    batch size or a sequence over 3840 tokens exits with code 2 and a
    message, before any upload.
+
+## Run-to-run noise on the GPU
+
+Kernel launches that accumulate with non-deterministic atomics make two
+runs of the same command differ slightly. After the 15-batch smoke
+([verification/README.md](../verification/README.md)), measured on an
+RX 6800:
+
+| Quantity | Same command twice | Streaming vs resident |
+|---|---|---|
+| trained head weights | ≤ 5.3e-3 | ≤ 5.3e-3 |
+| gradients | ≤ 5.5e-3 | ≤ 2.8e-3 |
+| optimizer moments | ≤ 8.4e-4 | ≤ 5.0e-4 |
+| fitted calibration temperature | up to 0.54 | up to 0.38 |
+
+The temperature is a handful of scalars fitted on a small validation set,
+which is why it moves most. Streaming sits at or below the run-to-run noise
+floor in every category: it introduces no discrepancy of its own.
+`compare_exports.py` reports these numbers for any pair of runs.
 
 ## What the CPU build can and cannot show
 

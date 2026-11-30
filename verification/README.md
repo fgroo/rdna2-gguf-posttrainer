@@ -30,14 +30,18 @@ $B --weights $W --rtok /tmp/rgp-smoke/train_soak.rtok --val-rtok /tmp/rgp-smoke/
 
 Both runs must exit 0 with a finite `val NLL`. The first logs
 `residency: RESIDENT`, the second `residency: STREAMING`. Each trains
-15 batches and reports throughput every ten steps.
+15 batches and reports throughput every ten steps (about 22 steps per
+second for these 256-token batches on an RX 6800; a far higher rate means
+GPU work is not happening — see docs/stability-rocm.md).
 
 To compare two runs — the same command twice, or resident against
 streaming — run `python3 verification/compare_exports.py <runA> <runB>`:
 it prints the largest difference and the cosine similarity per file. The
-host build gives exactly identical files; on a GPU expect a largest
-absolute weight difference of a few 1e-3, the noise floor of
-non-deterministic atomics. Anything larger deserves a look.
+host build gives exactly identical files. On a GPU (RX 6800) two runs of
+the same command differ by at most about 5e-3 in trained weights, 6e-3 in
+gradients and 1e-3 in optimizer moments, while the fitted calibration
+temperature moves by up to about 0.5; anything well beyond that deserves a
+look.
 
 ## Refusals must happen before any upload
 
