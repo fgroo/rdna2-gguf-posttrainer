@@ -16,9 +16,10 @@ Three entry points share the same kernels and optimizer:
 | **Queue mode** — `--weights … --rtok …` | Trains the option-marker decision head on real data. |
 | **Predictor training** — `--predictor-train …` | Trains the low-rank routing-predictor head from trace files ([predictor-head.md](predictor-head.md)). |
 
-## One source, two builds
+## One translation unit, two builds
 
-`src/trainer.cpp` compiles twice:
+`src/main.cpp`, which pulls in every module through
+`src/rdna2_posttrainer.h`, compiles twice:
 
 - with `hipcc` into the GPU program, and
 - with `g++` into a host program in which every GPU API is replaced by a
@@ -133,8 +134,13 @@ trainings. See [verification.md](verification.md).
 
 ## Finding things in the source
 
-Banner comments divide `src/trainer.cpp` into sections: platform shims and
-containers, quantization formats and their quantizers, kernels, the model
-description and checkpointing, the loss functions, the host (AVX2) path,
-queue mode (data loader, head, training loop), the predictor pipeline, and
-the self-test with `main`.
+`src/main.cpp` is the entry point. It includes `src/rdna2_posttrainer.h`,
+which includes the module headers in dependency order. By directory:
+`platform/` (HIP shims, device buffer, fail-fast assertions), `quant/`
+(block layouts, FP16 conversion, host quantizers), `kernels/` (all device
+kernels), `model/` (model description), `engine/` (frozen-weight storage,
+layer forward), `objectives/` (losses), `io/` (weight files, token data,
+npz), `train/` (checkpoints), `cli/`, `host/` (AVX2 path), `queue/`
+(decision head, option-marker objective, queue mode), `predictor/`, and
+`selftest/` (the gate suite). The modules form one translation unit and
+are not self-contained.

@@ -1,6 +1,6 @@
 # Low-rank routing-predictor head (self-test part 9)
 
-Implemented in `src/trainer.cpp` and gated by part 9 of the self-test. The
+Implemented in `src/predictor/predictor.h` and gated by part 9 of the self-test. The
 text below is the original design; the errata at the end list the
 corrections made during implementation. Where the two disagree, the code is
 right.

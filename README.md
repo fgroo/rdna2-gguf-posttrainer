@@ -190,13 +190,31 @@ Full description: [docs/design.md](docs/design.md) and
 ```
 .
 ├── build.sh               builds both targets into build/
-├── src/trainer.cpp        the program (one translation unit)
+├── src/
+│   ├── main.cpp           entry point: parse options, pick a mode
+│   ├── rdna2_posttrainer.h  includes every module below, in dependency order
+│   ├── platform/          HIP shims, device buffer, fail-fast assertions
+│   ├── quant/             block layouts, FP16 conversion, host quantizers
+│   ├── kernels/           all device kernels
+│   ├── model/             model description
+│   ├── engine/            frozen-weight storage, layer forward
+│   ├── objectives/        losses
+│   ├── io/                weight files, token data, npz
+│   ├── train/             checkpoints
+│   ├── cli/               command line
+│   ├── host/              AVX2 + F16C host path
+│   ├── queue/             decision head, option-marker objective, queue mode
+│   ├── predictor/         low-rank routing-predictor head
+│   └── selftest/          the gate suite (PARTs 1-9)
 ├── examples/model_desc/   a ready-made model description
-├── tools/                 converter, ROCm runtime probe
+├── tools/                 checkpoint converter, ROCm runtime probe
 ├── verification/          synthetic workload generators and check procedures
 └── docs/                  design, memory engine, ROCm stability, formats, verification, roadmap
 ```
 
+The modules are compiled as one translation unit, in the original
+dependency order, and are deliberately not self-contained; include
+`src/rdna2_posttrainer.h`, never a single module.
 ## Documentation
 
 | Document | Contents |

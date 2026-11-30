@@ -6,8 +6,8 @@ Notable user-visible changes. The complete history is in the git log.
 
 First public release.
 
-- Source moved to `src/trainer.cpp`. The per-version patch notes that used
-  to be stacked at the top of that file now live here.
+- The per-version patch notes that used to be stacked at the top of the
+  source file now live here.
 - Added `build.sh`, the MIT `LICENSE`, `THIRD_PARTY.md`,
   `CONTRIBUTING.md`, a CI workflow for the host build, and the `docs/` set.
 - Removed compiled binaries, superseded source versions and internal
